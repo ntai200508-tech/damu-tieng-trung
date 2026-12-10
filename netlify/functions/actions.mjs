@@ -45,10 +45,26 @@ const ITEMS = {
   "hang-rao": { kind: "decor", price: 60, cell: 7, name: "Hàng rào gỗ" },
   "cay-lon": { kind: "decor", price: 80, cell: 6, name: "Cây xanh lớn" },
   "ho-nuoc": { kind: "decor", price: 120, cell: 8, name: "Hồ sen nhỏ" },
-  "nha-go": { kind: "decor", price: 150, house: true, cell: 9, name: "Nhà gỗ" },
-  "nha-xinh": { kind: "decor", price: 300, house: true, cell: 10, name: "Nhà xinh" },
-  "lau-dai": { kind: "decor", price: 500, house: true, cell: 11, name: "Lâu đài hồng" },
+  "nha-go": { kind: "decor", price: 150, house: true, houseBonus: 1, cell: 9, name: "Nhà gỗ" },
+  "nha-xinh": { kind: "decor", price: 300, house: true, houseBonus: 2, cell: 10, name: "Nhà xinh" },
+  "lau-dai": { kind: "decor", price: 500, house: true, houseBonus: 4, cell: 11, name: "Lâu đài hồng" },
 };
+
+// Thưởng nhà: cá cộng thêm cho MỖI lần nhận thưởng nhiệm vụ (đăng nhập
+// ngày, chia sẻ, mỗi phiên học) theo ngôi nhà tốt nhất đã đặt trong
+// vườn; có nhiều nhà chỉ tính nhà tốt nhất.
+function houseBonusOf(gardenRows) {
+  let bonus = 0;
+  let houseName = null;
+  for (const g of gardenRows) {
+    const item = ITEMS[g.item_key];
+    if (item?.houseBonus && item.houseBonus > bonus) {
+      bonus = item.houseBonus;
+      houseName = item.name;
+    }
+  }
+  return { bonus, houseName };
+}
 
 function stageOf(xp) {
   return xp >= 300 ? 3 : xp >= 100 ? 2 : 1;
@@ -72,12 +88,13 @@ const SCHEMA_STATEMENTS = [
   "CREATE TABLE IF NOT EXISTS vocab_sets (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, name TEXT NOT NULL, created_at INTEGER NOT NULL)",
   "CREATE TABLE IF NOT EXISTS vocab_words (id INTEGER PRIMARY KEY AUTOINCREMENT, set_id INTEGER NOT NULL, hanzi TEXT NOT NULL, simplified TEXT NOT NULL DEFAULT '', pinyin TEXT NOT NULL DEFAULT '', meaning TEXT NOT NULL DEFAULT '')",
   "CREATE TABLE IF NOT EXISTS dict_cache (key TEXT PRIMARY KEY, payload TEXT NOT NULL, created_at INTEGER NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS user_logos (user_id INTEGER PRIMARY KEY, species TEXT NOT NULL, stage INTEGER NOT NULL DEFAULT 3, bg TEXT NOT NULL DEFAULT '#ffe3d3', name TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL)",
 ];
 
 const SCHEMA_TABLES = [
   "users", "sessions", "pets", "wallets", "inventory", "garden",
   "daily_claims", "study_sessions", "radical_progress", "vocab_sets",
-  "vocab_words", "dict_cache",
+  "vocab_words", "dict_cache", "user_logos",
 ];
 let schemaReady = false;
 let schemaPromise = null;
@@ -87,8 +104,8 @@ async function ensureSchema(db) {
   // lỗi thì xoá promise để request sau thử lại.
   if (!schemaPromise) {
     schemaPromise = (async () => {
-      // Kiểm tra nhanh bằng MỘT query: đủ 12 bảng thì bỏ qua toàn bộ DDL.
-      // Lần đầu (database trống) mới chạy 13 câu CREATE ... IF NOT EXISTS —
+      // Kiểm tra nhanh bằng MỘT query: đủ bảng thì bỏ qua toàn bộ DDL.
+      // Lần đầu (database trống) mới chạy các câu CREATE ... IF NOT EXISTS —
       // vẫn gọn trong giới hạn thời gian của một Function invocation.
       const probe = await q1(
         db,
@@ -453,7 +470,9 @@ const ACTIONS = {
     const sessions = await qAll(db, "SELECT id FROM study_sessions WHERE user_id = ? AND day = ?", userId, day);
     const inv = await qAll(db, "SELECT item_key, qty FROM inventory WHERE user_id = ?", userId);
     const gardenRows = await qAll(db, "SELECT * FROM garden WHERE user_id = ?", userId);
+    const logoRow = await q1(db, "SELECT * FROM user_logos WHERE user_id = ?", userId);
     const hasHouse = gardenRows.some((g) => ITEMS[g.item_key]?.house);
+    const { bonus: houseBonus, houseName } = houseBonusOf(gardenRows);
     const sessionsToday = sessions.length;
     const nextAt = [5, 10, 20].find((m) => sessionsToday < m) ?? null;
     return {
@@ -465,6 +484,11 @@ const ACTIONS = {
       sessionsToday,
       nextSessionReward: sessionReward(sessionsToday + 1).reward,
       nextMilestoneAt: nextAt,
+      houseBonus,
+      houseName,
+      logo: logoRow
+        ? { species: logoRow.species, stage: logoRow.stage, bg: logoRow.bg, name: logoRow.name }
+        : null,
       inventory: inv.filter((i) => i.qty > 0).map((i) => ({ itemKey: i.item_key, qty: i.qty })),
       petLayout:
         pet && pet.layout_x !== null && pet.layout_y !== null && pet.layout_w !== null
@@ -486,12 +510,14 @@ const ACTIONS = {
     );
     if (existing) {
       const wallet = await q1(db, "SELECT fish FROM wallets WHERE user_id = ?", userId);
-      return { fishEarned: 0, fish: wallet?.fish ?? 0, already: true };
+      return { fishEarned: 0, houseBonus: 0, fish: wallet?.fish ?? 0, already: true };
     }
     await run(db, "INSERT INTO daily_claims (user_id, day, kind) VALUES (?, ?, ?)", userId, day, args.kind);
-    const earned = args.kind === "login" ? LOGIN_FISH : SHARE_FISH;
+    const gardenRows = await qAll(db, "SELECT item_key FROM garden WHERE user_id = ?", userId);
+    const { bonus: houseBonus } = houseBonusOf(gardenRows);
+    const earned = (args.kind === "login" ? LOGIN_FISH : SHARE_FISH) + houseBonus;
     const fish = await addFish(db, userId, earned);
-    return { fishEarned: earned, fish, already: false };
+    return { fishEarned: earned, houseBonus, fish, already: false };
   },
 
   async completeStudySession(env, args) {
@@ -502,7 +528,9 @@ const ACTIONS = {
     const before = await qAll(db, "SELECT id FROM study_sessions WHERE user_id = ? AND day = ?", userId, day);
     const sessionNumber = before.length + 1;
     const { reward, milestone } = sessionReward(sessionNumber);
-    const earned = reward + milestone;
+    const gardenRows = await qAll(db, "SELECT item_key FROM garden WHERE user_id = ?", userId);
+    const { bonus: houseBonus } = houseBonusOf(gardenRows);
+    const earned = reward + milestone + houseBonus;
     await run(
       db,
       "INSERT INTO study_sessions (user_id, day, kind, fish_earned, created_at) VALUES (?, ?, ?, ?, ?)",
@@ -511,7 +539,7 @@ const ACTIONS = {
     const fish = await addFish(db, userId, earned);
     const pet = await loadPet(db, userId);
     if (pet) await run(db, "UPDATE pets SET xp = ? WHERE user_id = ?", pet.xp + 5, userId);
-    return { fishEarned: earned, milestoneBonus: milestone, fish, sessionsToday: sessionNumber };
+    return { fishEarned: earned, milestoneBonus: milestone, houseBonus, fish, sessionsToday: sessionNumber };
   },
 
   async feedPet(env, args) {
@@ -620,9 +648,34 @@ const ACTIONS = {
     return {
       items: Object.entries(ITEMS).map(([key, it]) => ({
         key, name: it.name, kind: it.kind, price: it.price, cell: it.cell,
-        house: !!it.house, hunger: it.hunger ?? 0, xp: it.xp ?? 0,
+        house: !!it.house, houseBonus: it.houseBonus ?? 0, hunger: it.hunger ?? 0, xp: it.xp ?? 0,
       })),
     };
+  },
+
+  async saveLogo(env, args) {
+    const db = env.DB;
+    const userId = await requireUser(db, args.token);
+    const species = str(args.species, 1, 40, "Loài thú");
+    if (!SPECIES.includes(species)) throw new Error("Chưa có loài thú này.");
+    const stage = Math.trunc(num(args.stage, 1, 3, "Giai đoạn"));
+    const bg = str(args.bg, 7, 7, "Màu nền");
+    if (!/^#[0-9a-fA-F]{6}$/.test(bg)) throw new Error("Màu nền chưa hợp lệ.");
+    const name = str(args.name ?? "", 0, 16, "Tên trên logo").trim();
+    await run(
+      db,
+      `INSERT INTO user_logos (user_id, species, stage, bg, name, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(user_id) DO UPDATE SET species = excluded.species, stage = excluded.stage, bg = excluded.bg, name = excluded.name, updated_at = excluded.updated_at`,
+      userId, species, stage, bg, name, Date.now(),
+    );
+    return { ok: true };
+  },
+
+  async clearLogo(env, args) {
+    const db = env.DB;
+    const userId = await requireUser(db, args.token);
+    await run(db, "DELETE FROM user_logos WHERE user_id = ?", userId);
+    return { ok: true };
   },
 
   async getRadicals() {
