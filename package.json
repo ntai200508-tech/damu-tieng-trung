@@ -1,0 +1,9 @@
+{
+  "name": "damu-netlify",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@netlify/database": "^2.0.4",
+    "pg": "^8.23.1"
+  }
+}

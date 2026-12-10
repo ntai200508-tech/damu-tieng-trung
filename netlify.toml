@@ -1,0 +1,6 @@
+[build]
+  publish = "public"
+  functions = "netlify/functions"
+
+[functions."actions"]
+  node_bundler = "esbuild"
