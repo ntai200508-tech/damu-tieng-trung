@@ -479,15 +479,18 @@ async function lookupChar(text) {
   if (!d) return null;
   const entry = charToEntry(d);
   if (!entry.hanzi) return null;
-  const examples = [];
+  // Các từ ví dụ độc lập nhau: tải SONG SONG (trước đây 4 lượt chờ
+  // nối tiếp — một phần lớn độ chậm khi tra một chữ đơn như 猫).
   const words = Array.isArray(d.example_words) ? d.example_words : [];
-  for (const w of words.slice(0, 4)) {
-    const wd = await apiGet(`/words/${encodeURIComponent(w)}`);
-    if (wd) {
+  const fetched = await Promise.all(
+    words.slice(0, 4).map(async (w) => {
+      const wd = await apiGet(`/words/${encodeURIComponent(w)}`);
+      if (!wd) return null;
       const e = charToEntry(wd);
-      if (e.hanzi) examples.push(e);
-    }
-  }
+      return e.hanzi ? e : null;
+    }),
+  );
+  const examples = fetched.filter(Boolean);
   return { entry, examples };
 }
 
@@ -522,11 +525,14 @@ async function fetchHanEntries(env, hanText) {
     const viaTrad = await lookupWord(base);
     if (viaTrad) return [viaTrad.entry, ...viaTrad.components];
   }
-  // Ghép từ từng chữ của dạng phồn thể (API có dữ liệu từng chữ).
+  // Ghép từ từng chữ của dạng phồn thể (API có dữ liệu từng chữ) —
+  // tải SONG SONG mọi chữ thay vì lần lượt.
   const chars = [...base];
+  const fetchedChars = await Promise.all(
+    chars.map((ch) => apiGet(`/characters/${encodeURIComponent(ch)}`)),
+  );
   const charEntries = [];
-  for (const ch of chars) {
-    const cd = await apiGet(`/characters/${encodeURIComponent(ch)}`);
+  for (const cd of fetchedChars) {
     if (!cd) return [];
     const e = charToEntry(cd);
     if (!e.hanzi) return [];
@@ -542,13 +548,17 @@ async function fetchHanEntries(env, hanText) {
   return [head, ...charEntries];
 }
 
-/** Từ Hán (giản thể) này có MỤC TỪ THẬT trong API không? Thử nguyên
- *  văn rồi thử dạng phồn thể tương ứng qua /words. */
-async function hasWordEntry(env, simpText) {
-  if (await lookupWord(simpText)) return true;
+/** Thăm dò một từ Hán (giản thể): có MỤC TỪ THẬT trong API không?
+ *  Thử nguyên văn và dạng phồn thể SONG SONG; trúng thì trả luôn kết
+ *  quả tra được (mục từ + chữ thành phần) để caller khỏi tra lại —
+ *  trước đây bước thăm dò và bước tra thật chạy nối tiếp, tốn gấp đôi
+ *  số lượt gọi API. Không trúng trả null. */
+async function probeWordEntry(env, simpText) {
+  const attempts = [lookupWord(simpText)];
   const trad = await toTraditional(env, simpText);
-  if (trad && trad !== simpText && (await lookupWord(trad))) return true;
-  return false;
+  if (trad && trad !== simpText) attempts.push(lookupWord(trad));
+  const results = await Promise.all(attempts);
+  return results.find((r) => r) ?? null;
 }
 
 // Phát âm: Baidu Fanyi TTS -> Google Translate TTS (giống bản gốc, bỏ
@@ -970,8 +980,14 @@ const ACTIONS = {
       // sang GIẢN THỂ (tên nước dịch nguyên cụm: "nước Mỹ" → 美国;
       // "nước" → 水), tra chữ Hán đó lấy pinyin + nghĩa chuẩn, rồi gộp
       // thêm kết quả tìm theo tiếng Anh (khử trùng lặp).
-      const chineseQuery = ((await aiTranslate(env, q, "vi", "zh-Hans")) || "").trim();
-      const englishQuery = (await aiTranslate(env, q, "vi", "en")) || q;
+      // Hai lượt dịch (Việt->Trung, Việt->Anh) ĐỘC LẬP nhau: chạy
+      // SONG SONG thay vì chờ nhau nối tiếp như trước.
+      const [chineseRaw, englishRaw] = await Promise.all([
+        aiTranslate(env, q, "vi", "zh-Hans"),
+        aiTranslate(env, q, "vi", "en"),
+      ]);
+      const chineseQuery = (chineseRaw || "").trim();
+      const englishQuery = englishRaw || q;
       // Chốt chặn chất lượng: bản dịch dạng CÂU dài/dấu câu (dịch vụ
       // dịch dự phòng đôi khi dịch một từ thành cả câu) không được
       // lọt vào đường tra chữ Hán — thà chỉ dùng đường tiếng Anh bên
@@ -980,7 +996,10 @@ const ACTIONS = {
         chineseQuery && chineseQuery.length <= 8 && !/[。！？；：、,.!?;:]/.test(chineseQuery)
           ? chineseQuery
           : "";
-      if (hanQuery && HAS_HAN.test(hanQuery)) {
+      // Đường tra chữ Hán và đường tìm theo tiếng Anh ĐỘC LẬP nhau:
+      // chạy SONG SONG, kết quả chính (chữ Hán) luôn đứng đầu.
+      const hanPromise = (async () => {
+        if (!hanQuery || !HAS_HAN.test(hanQuery)) return [];
         // Dịch máy đôi khi cho dạng CỤM chứ không phải mục từ: vd
         // "lễ phép" -> "有礼貌的" (cụm tính từ, API không có mục từ
         // riêng) trong khi mục từ điển thật là danh từ gốc 礼貌 (có
@@ -989,19 +1008,25 @@ const ACTIONS = {
         // và trạng từ 很 ở đầu) rồi ƯU TIÊN ứng viên đầu tiên có MỤC
         // TỪ THẬT trong API; không ứng viên nào có mục thật thì tra
         // nguyên bản dịch qua đường ghép chữ như cũ (vd 你好, 学中文).
+        // Mọi ứng viên được thăm dò SONG SONG và ứng viên trúng được
+        // dùng luôn kết quả đã tra, không tra lại lần hai.
         const candidates = [hanQuery];
         const noDe = hanQuery.replace(/的$/, "");
         if (noDe && noDe !== chineseQuery) candidates.push(noDe);
         const coreWord = noDe.replace(/^(有|是|很)/, "");
         if (coreWord && coreWord !== noDe && coreWord.length >= 2) candidates.push(coreWord);
-        let picked = "";
-        for (const c of candidates) {
-          if (c.length < 2) continue;
-          if (await hasWordEntry(env, c)) { picked = c; break; }
-        }
-        raw.push(...(await fetchHanEntries(env, picked || hanQuery)));
-      }
-      const data = await apiGet(`/search?q=${encodeURIComponent(englishQuery)}&limit=10`);
+        const probes = await Promise.all(
+          candidates.map((c) => (c.length >= 2 ? probeWordEntry(env, c) : Promise.resolve(null))),
+        );
+        const hit = probes.find((p) => p);
+        if (hit) return [hit.entry, ...hit.components];
+        return fetchHanEntries(env, hanQuery);
+      })();
+      const [hanRaw, data] = await Promise.all([
+        hanPromise,
+        apiGet(`/search?q=${encodeURIComponent(englishQuery)}&limit=10`),
+      ]);
+      raw.push(...hanRaw);
       if (data) {
         const chars = Array.isArray(data.characters) ? data.characters : [];
         const words = Array.isArray(data.words) ? data.words : [];
