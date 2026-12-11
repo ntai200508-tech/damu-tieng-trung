@@ -1,4 +1,4 @@
-import { getDatabase } from "@netlify/database";
+import { getConnectionString } from "@netlify/database";
 import { Pool } from "pg";
 
 // =====================================================================
@@ -45,38 +45,10 @@ const ITEMS = {
   "hang-rao": { kind: "decor", price: 60, cell: 7, name: "Hàng rào gỗ" },
   "cay-lon": { kind: "decor", price: 80, cell: 6, name: "Cây xanh lớn" },
   "ho-nuoc": { kind: "decor", price: 120, cell: 8, name: "Hồ sen nhỏ" },
-  "nha-go": { kind: "decor", price: 150, house: true, houseBonus: 1, cell: 9, name: "Nhà gỗ" },
-  "nha-xinh": { kind: "decor", price: 300, house: true, houseBonus: 2, cell: 10, name: "Nhà xinh" },
-  "lau-dai": { kind: "decor", price: 500, house: true, houseBonus: 4, cell: 11, name: "Lâu đài hồng" },
+  "nha-go": { kind: "decor", price: 150, house: true, cell: 9, name: "Nhà gỗ" },
+  "nha-xinh": { kind: "decor", price: 300, house: true, cell: 10, name: "Nhà xinh" },
+  "lau-dai": { kind: "decor", price: 500, house: true, cell: 11, name: "Lâu đài hồng" },
 };
-
-// Thưởng nhà: cá cộng thêm cho MỖI lần nhận thưởng nhiệm vụ (đăng nhập
-// ngày, chia sẻ, mỗi phiên học) theo ngôi nhà tốt nhất người dùng ĐÃ SỞ
-// HỮU. Khu vườn đã bỏ hẳn nên tính theo nhà trong kho (qty > 0) cộng
-// nhà từng đặt trong vườn cũ (bảng garden giữ nguyên dữ liệu); có
-// nhiều nhà chỉ tính nhà tốt nhất.
-function houseBonusOf(ownedRows) {
-  let bonus = 0;
-  let houseName = null;
-  for (const g of ownedRows) {
-    const item = ITEMS[g.item_key];
-    if (item?.houseBonus && item.houseBonus > bonus) {
-      bonus = item.houseBonus;
-      houseName = item.name;
-    }
-  }
-  return { bonus, houseName };
-}
-
-/** Gộp danh sách nhà đã sở hữu từ kho + vườn cũ để tính thưởng nhà. */
-async function loadOwnedHouseRows(db, userId) {
-  const inv = await qAll(db, "SELECT item_key, qty FROM inventory WHERE user_id = ?", userId);
-  const gardenRows = await qAll(db, "SELECT item_key FROM garden WHERE user_id = ?", userId);
-  const owned = [];
-  for (const i of inv) if (i.qty > 0) owned.push({ item_key: i.item_key });
-  for (const g of gardenRows) owned.push({ item_key: g.item_key });
-  return owned;
-}
 
 function stageOf(xp) {
   return xp >= 300 ? 3 : xp >= 100 ? 2 : 1;
@@ -100,39 +72,13 @@ const SCHEMA_STATEMENTS = [
   "CREATE TABLE IF NOT EXISTS vocab_sets (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, name TEXT NOT NULL, created_at INTEGER NOT NULL)",
   "CREATE TABLE IF NOT EXISTS vocab_words (id INTEGER PRIMARY KEY AUTOINCREMENT, set_id INTEGER NOT NULL, hanzi TEXT NOT NULL, simplified TEXT NOT NULL DEFAULT '', pinyin TEXT NOT NULL DEFAULT '', meaning TEXT NOT NULL DEFAULT '')",
   "CREATE TABLE IF NOT EXISTS dict_cache (key TEXT PRIMARY KEY, payload TEXT NOT NULL, created_at INTEGER NOT NULL)",
-  "CREATE TABLE IF NOT EXISTS user_logos (user_id INTEGER PRIMARY KEY, species TEXT NOT NULL, stage INTEGER NOT NULL DEFAULT 3, bg TEXT NOT NULL DEFAULT '#ffe3d3', name TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL)",
 ];
 
-const SCHEMA_TABLES = [
-  "users", "sessions", "pets", "wallets", "inventory", "garden",
-  "daily_claims", "study_sessions", "radical_progress", "vocab_sets",
-  "vocab_words", "dict_cache", "user_logos",
-];
 let schemaReady = false;
-let schemaPromise = null;
 async function ensureSchema(db) {
   if (schemaReady) return;
-  // Nhiều request tới cùng lúc chỉ chạy khởi tạo MỘT lần (single-flight);
-  // lỗi thì xoá promise để request sau thử lại.
-  if (!schemaPromise) {
-    schemaPromise = (async () => {
-      // Kiểm tra nhanh bằng MỘT query: đủ bảng thì bỏ qua toàn bộ DDL.
-      // Lần đầu (database trống) mới chạy các câu CREATE ... IF NOT EXISTS —
-      // vẫn gọn trong giới hạn thời gian của một Function invocation.
-      const probe = await q1(
-        db,
-        `SELECT count(*) AS c FROM information_schema.tables WHERE table_schema = 'public' AND table_name IN (${SCHEMA_TABLES.map((t) => `'${t}'`).join(", ")})`,
-      );
-      if (Number(probe?.c ?? 0) < SCHEMA_TABLES.length) {
-        await db.batch(SCHEMA_STATEMENTS.map((s) => db.prepare(s)));
-      }
-      schemaReady = true;
-    })().catch((e) => {
-      schemaPromise = null;
-      throw e;
-    });
-  }
-  await schemaPromise;
+  await db.batch(SCHEMA_STATEMENTS.map((s) => db.prepare(s)));
+  schemaReady = true;
 }
 
 async function q1(db, sql, ...params) {
@@ -295,270 +241,24 @@ function charToEntry(c) {
 const HAS_HAN = /[㐀-鿿]/;
 const HAS_VIET = /[àáâãèéêìíòóôõùúăđĩũơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹÀÁÂÃÈÉÊÌÍÒÓÔÕÙÚĂĐĨŨƠƯẠẢẤẦẨẪẬẮẰẲẴẶẸẺẼẾỀỂỄỆỈỊỌỎỐỒỔỖỘỚỜỞỠỢỤỦỨỪỬỮỰỲỴỶỸ]/;
 
-/** Dịch giữa các ngôn ngữ: TRANSLATE do chủ web cấu hình (nếu có) ->
- *  Workers AI (nếu có) -> nguồn dịch tích hợp không cần cấu hình
- *  (builtinTranslate). Nhờ nguồn tích hợp, đường dịch luôn chạy trên
- *  mọi nền tảng, kể cả Netlify không có cấu hình nào thêm. */
+/** Dịch một câu Anh -> Việt (hoặc Việt -> Anh) bằng Workers AI nếu có. */
 async function aiTranslate(env, text, sourceLang, targetLang) {
   if (!env || !text) return null;
   if (typeof env.TRANSLATE === "function") {
     try { const t = await env.TRANSLATE(text, sourceLang, targetLang); if (t) return t; } catch { /* thử nguồn tiếp */ }
   }
-  if (env.AI) {
-    try {
-      const out = await env.AI.run("@cf/meta/m2m100-1.2b", {
-        text,
-        source_lang: sourceLang,
-        target_lang: targetLang,
-      });
-      const t = String(out?.translated_text ?? "").trim();
-      if (t) return t;
-    } catch { /* thử nguồn tích hợp bên dưới */ }
-  }
-  return builtinTranslate(text, sourceLang, targetLang);
-}
-
-// Nguồn dịch TÍCH HỢP — luôn có mặt, không cần chủ web cấu hình gì và
-// không cần key: endpoint từ điển công khai của Google Chrome
-// (clients5.google.com/translate_a/t?client=dict-chrome-ex). Kiểm chứng
-// 2026-12-10 từ IP máy chủ: vi->zh-CN (nước Mỹ->美国, xin chào->你好,
-// mèo->猫, học tiếng Trung->学中文, cảm ơn->谢谢, lễ phép->有礼貌的),
-// vi->en (lễ phép->polite), en->vi, zh-CN->zh-TW (礼貌->禮貌),
-// zh-TW->zh-CN đều đúng. Đây là sửa gốc của lỗi "từ điển tiếng Việt
-// không tra được" trên bản web thật: trước đây aiTranslate chỉ chạy
-// khi chủ web tự cấu hình LIBRETRANSLATE_URL hoặc khi có Workers AI
-// của Cloudflare — trên Netlify không có cả hai nên MỌI lượt dịch đều
-// trả null, đường Việt->Trung chết hẳn (bài kiểm thử cũ không bắt
-// được vì nó tiêm một máy LibreTranslate giả lập).
-const GT_LANG = { "zh-Hans": "zh-CN", "zh-Hant": "zh-TW", zh: "zh-CN" };
-async function builtinTranslate(text, sourceLang, targetLang) {
-  const sl = GT_LANG[sourceLang] ?? sourceLang;
-  const tl = GT_LANG[targetLang] ?? targetLang;
-  if (!sl || !tl || sl === tl || !text) return null;
-  // Nguồn 1: endpoint từ điển Chrome. Có lúc bị giới hạn tốc độ tạm
-  // thời (HTTP 429) -> chờ ngắn rồi thử lại một lần trước khi bỏ.
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const url =
-        "https://clients5.google.com/translate_a/t?client=dict-chrome-ex" +
-        `&sl=${encodeURIComponent(sl)}&tl=${encodeURIComponent(tl)}&q=${encodeURIComponent(text)}`;
-      const res = await fetch(url, {
-        headers: {
-          "User-Agent":
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
-        },
-        signal: AbortSignal.timeout(8000),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data)) {
-          const t = data.filter((x) => typeof x === "string").join("").trim();
-          if (t) return t;
-        }
-        break;
-      }
-      if (res.status !== 429 && res.status < 500) break;
-    } catch {
-      break;
-    }
-    await new Promise((r) => setTimeout(r, 700));
-  }
-  // Nguồn 2 (dự phòng): MinT của Wikimedia (máy chủ cxserver) —
-  // miễn phí, không cần key, hạ tầng Wikimedia không bị giới hạn tốc
-  // độ như Google; chất lượng dịch câu ngắn không đều bằng nguồn 1
-  // nên chỉ dùng khi nguồn 1 lỗi. Mã "zh" của MinT dùng chung cho cả
-  // giản/phồn (đầu ra có thể là phồn thể — các bước sau tự đổi về
-  // giản thể như với dữ liệu API Đài Loan).
+  if (!env.AI) return null;
   try {
-    const from = sl === "zh-CN" || sl === "zh-TW" ? "zh" : sl;
-    const to = tl === "zh-CN" || tl === "zh-TW" ? "zh" : tl;
-    if (from !== to) {
-      const res = await fetch(`https://cxserver.wikimedia.org/v2/translate/${from}/${to}/MinT`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "User-Agent": "damu-dictionary/1.0" },
-        body: JSON.stringify({
-          html: `<p>${text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")}</p>`,
-        }),
-        signal: AbortSignal.timeout(12000),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        const t = String(data?.contents ?? "").replace(/<[^>]+>/g, "").trim();
-        // MinT trả nguyên văn đầu vào khi không dịch được: bỏ qua.
-        if (t && t !== text) return t;
-      }
-    }
-  } catch { /* thử nguồn tiếp */ }
-  // Nguồn 3 (dự phòng cuối): MyMemory — miễn phí theo hạn mức ngày/IP.
-  try {
-    const pair = `${sl}|${tl}`;
-    const res = await fetch(
-      `https://api.mymemory.translated.net/get?q=${encodeURIComponent(text)}&langpair=${encodeURIComponent(pair)}`,
-      { headers: { "User-Agent": "Mozilla/5.0" }, signal: AbortSignal.timeout(8000) },
-    );
-    if (res.ok) {
-      const data = await res.json();
-      const t = String(data?.responseData?.translatedText ?? "").trim();
-      if (t && !/MYMEMORY WARNING|QUERY LENGTH LIMIT|INVALID|NO QUERY SPECIFIED/i.test(t)) return t;
-    }
-  } catch { /* hết nguồn tích hợp */ }
-  return null;
-}
-
-/** Dịch NHIỀU đoạn trong MỘT lượt gọi (đánh số dòng) để tiết kiệm số
- *  lần gọi dịch vụ dịch — một lượt tra chưa cache trước đây tốn tới
- *  ~20 lượt dịch lẻ (đổi giản thể + dịch nghĩa cho từng kết quả) nên
- *  rất dễ dính giới hạn tốc độ. Số dòng trả về lệch với số đoạn gửi
- *  đi thì coi như thất bại (mảng toàn null) để caller dịch lẻ. */
-async function aiTranslateBatch(env, texts, sourceLang, targetLang) {
-  if (texts.length === 0) return [];
-  if (texts.length === 1) return [await aiTranslate(env, texts[0], sourceLang, targetLang)];
-  const joined = texts.map((t, i) => `${i + 1}. ${t}`).join("\n");
-  const out = await aiTranslate(env, joined, sourceLang, targetLang);
-  if (!out) return texts.map(() => null);
-  const lines = out.split("\n").map((l) => l.replace(/^\s*\d+\s*[.)、．]\s*/, "").trim());
-  if (lines.length !== texts.length) return texts.map(() => null);
-  return lines.map((l) => l || null);
-}
-
-// Bảng đổi hệ chữ theo TỪNG KÝ TỰ, trích từ dữ liệu mở OpenCC
-// (STCharacters.txt / TSCharacters.txt, giấy phép Apache-2.0,
-// github.com/BYVoid/OpenCC): mỗi bảng là chuỗi các cặp ký tự
-// (ký tự gốc)(ký tự đích) liên tiếp. Nhờ bảng này, đổi giản<->phồn
-// là phép tra bảng tại chỗ, KHÔNG cần dịch vụ dịch nữa — trước
-// đây bước đổi hệ chữ cũng đi qua aiTranslate nên khi mọi nguồn
-// dịch lỗi, kết quả tra còn nguyên phồn thể (vd tra 'nước Mỹ' ra
-// 美國 thay vì 美国).
-const S2T_PAIRS = "㐷傌㐹㑶㐽偑㑇㑳㑈倲㑔㑯㑩儸㓆𠗣㓥劏㓰劃㔉劚㖊噚㖞喎㘎㘚㚯㜄㛀媰㛟𡞵㛠𡢃㛣㜏㛤孋㛿𡠹㟆㠏㟜𡾱㟥嵾㡎幓㤘㥮㤽懤㥪慺㧏掆㧐㩳㧑撝㧟擓㧰擽㨫㩜㭎棡㭏椲㭣𣙎㭤樢㭴樫㱩殰㱮殨㲿瀇㳔濧㳕灡㳠澾㳡濄㳢𣾷㳽瀰㴋潚㶉鸂㶶燶㶽煱㺍獱㻅璯㻏𤫩㻘𤪺䀥䁻䁖瞜䂵碽䃅磾䅉稏䅟穇䅪𥢢䇲筴䉤籔䌶䊷䌷紬䌸縳䌹絅䌺䋙䌻䋚䌼綐䌽綵䌾䋻䌿䋹䍀繿䍁繸䍠䍦䎬䎱䏝膞䑽𦪙䓓薵䓕薳䓖藭䓨罃䗖螮䘛𧝞䘞𧜗䙊𧜵䙌䙡䙓襬䜣訢䜤鿁䜥𧩙䜧䜀䜩讌䝙貙䞌𧵳䞍䝼䞎𧶧䞐賰䟢躎䢀𨊰䢁𨊸䢂𨋢䥺釾䥽鏺䥾䥱䥿𨯅䦀𨦫䦁𨧜䦂䥇䦃鐯䦅鐥䦆钁䦶䦛䦷䦟䩄靦䭪𩞯䯃𩣑䯄騧䯅䯀䲝䱽䲞𩶘䲟鮣䲠鰆䲡鰌䲢鰧䲣䱷䴓鳾䴔鵁䴕鴷䴖鶄䴗鶪䴘鷉䴙鸊䶮龑万萬与與丑醜专專业業丛叢东東丝絲丢丟两兩严嚴丧喪个個丰豐临臨为爲丽麗举舉么麼义義乌烏乐樂乔喬习習乡鄉书書买買乱亂争爭于於亏虧云雲亘亙亚亞产產亩畝亲親亵褻亸嚲亿億仅僅仆僕从從仑侖仓倉仪儀们們价價众衆优優伙夥会會伛傴伞傘伟偉传傳伡俥伣俔伤傷伥倀伦倫伧傖伪僞伫佇体體余餘佣傭佥僉侠俠侣侶侥僥侦偵侧側侨僑侩儈侪儕侬儂侭儘俣俁俦儔俨儼俩倆俪儷俫倈俭儉债債倾傾偬傯偻僂偾僨偿償傤儎傥儻傧儐储儲傩儺儿兒兑兌兖兗党黨兰蘭关關兴興兹茲养養兽獸冁囅内內冈岡册冊写寫军軍农農冯馮冲衝决決况況冻凍净淨凄悽准準凉涼减減凑湊凛凜几幾凤鳳凫鳧凭憑凯凱凶兇击擊凿鑿刍芻划劃刘劉则則刚剛创創删刪别別刬剗刭剄刹剎刽劊刾㓨刿劌剀剴剂劑剐剮剑劍剥剝剧劇劝勸办辦务務劢勱动動励勵劲勁劳勞势勢勋勳勚勩匀勻匦匭匮匱区區医醫华華协協单單卖賣占佔卢盧卤滷卧臥卫衛却卻卺巹厂廠厅廳历歷厉厲压壓厌厭厍厙厐龎厕廁厘釐厢廂厣厴厦廈厨廚厩廄厮廝县縣叁叄参參叆靉叇靆双雙发發变變叙敘叠疊台臺叶葉号號叹嘆叽嘰吁籲吃喫后後吓嚇吕呂吗嗎吨噸听聽启啓吴吳呐吶呒嘸呓囈呕嘔呖嚦呗唄员員呙咼呛嗆呜嗚咏詠咙嚨咛嚀咝噝咤吒咨諮咸鹹响響哑啞哒噠哓嘵哔嗶哕噦哗譁哙噲哜嚌哝噥哟喲唇脣唛嘜唝嗊唠嘮唡啢唢嗩唤喚啧嘖啬嗇啭囀啮齧啯嘓啰囉啴嘽啸嘯喷噴喽嘍喾嚳嗫囁嗳噯嘘噓嘤嚶嘱囑噜嚕嚣囂团團园園囱囪围圍囵圇国國图圖圆圓圣聖圹壙场場坏壞块塊坚堅坛壇坜壢坝壩坞塢坟墳坠墜垄壟垅壠垆壚垒壘垦墾垩堊垫墊垭埡垯墶垱壋垲塏垴堖埘塒埙壎埚堝堑塹堕墮塆壪墙牆壮壯声聲壳殼壶壺壸壼处處备備复復够夠头頭夸誇夹夾夺奪奁奩奂奐奋奮奖獎奥奧妆妝妇婦妈媽妩嫵妪嫗妫嬀姗姍姹奼娄婁娅婭娆嬈娇嬌娈孌娱娛娲媧娴嫺婳嫿婴嬰婵嬋婶嬸媪媼媭嬃嫒嬡嫔嬪嫱嬙嬷嬤孙孫学學孪孿宁寧宝寶实實宠寵审審宪憲宫宮宽寬宾賓寝寢对對寻尋导導寿壽将將尔爾尘塵尝嘗尧堯尴尷尸屍尽盡层層屃屓屉屜届屆属屬屡屢屦屨屿嶼岁歲岂豈岖嶇岗崗岘峴岚嵐岛島岩巖岭嶺岳嶽岽崬岿巋峃嶨峄嶧峡峽峣嶢峤嶠峥崢峦巒峰峯崂嶗崃崍崄嶮崭嶄嵘嶸嵚嶔嵝嶁巅巔巩鞏巯巰币幣帅帥师師帏幃帐帳帘簾帜幟带帶帧幀帮幫帱幬帻幘帼幗幂冪干幹并並广廣庄莊庆慶床牀庐廬庑廡库庫应應庙廟庞龐废廢庼廎廪廩开開异異弃棄弑弒张張弥彌弪弳弯彎弹彈强強归歸当當录錄彟彠彦彥彨彲彻徹征徵径徑徕徠忆憶忏懺忧憂忾愾怀懷态態怂慫怃憮怄慪怅悵怆愴怜憐总總怼懟怿懌恋戀恒恆恳懇恶惡恸慟恹懨恺愷恻惻恼惱恽惲悦悅悫愨悬懸悭慳悮悞悯憫惊驚惧懼惨慘惩懲惫憊惬愜惭慚惮憚惯慣愠慍愤憤愦憒愿願慑懾慭憖懑懣懒懶懔懍戆戇戋戔戏戲戗戧战戰戬戩戯戱户戶扑撲执執扩擴扪捫扫掃扬揚扰擾抚撫抛拋抟摶抠摳抡掄抢搶护護报報担擔拟擬拢攏拣揀拥擁拦攔拧擰拨撥择擇挂掛挚摯挛攣挜掗挝撾挞撻挟挾挠撓挡擋挢撟挣掙挤擠挥揮挦撏捝挩捞撈损損捡撿换換捣搗据據掳擄掴摑掷擲掸撣掺摻掼摜揽攬揾搵揿撳搀攙搁擱搂摟搄揯搅攪携攜摄攝摅攄摆擺摇搖摈擯摊攤撄攖撑撐撵攆撷擷撸擼撺攛擜㩵擞擻攒攢敌敵敚敓敛斂敩斆数數斋齋斓斕斗鬥斩斬断斷无無旧舊时時旷曠旸暘昙曇昵暱昼晝昽曨显顯晋晉晒曬晓曉晔曄晕暈晖暉暂暫暅𣈶暧曖术術朴樸机機杀殺杂雜权權杠槓条條来來杨楊杩榪杰傑极極构構枞樅枢樞枣棗枥櫪枧梘枨棖枪槍枫楓枭梟柜櫃柠檸柽檉栀梔栅柵标標栈棧栉櫛栊櫳栋棟栌櫨栎櫟栏欄树樹栖棲样樣栾欒桠椏桡橈桢楨档檔桤榿桥橋桦樺桧檜桨槳桩樁桪樳梦夢梼檮梾棶梿槤检檢棁梲棂欞椁槨椝槼椟櫝椠槧椢槶椤欏椫樿椭橢椮槮楼樓榄欖榅榲榇櫬榈櫚榉櫸榝樧槚檟槛檻槟檳槠櫧横橫樯檣樱櫻橥櫫橱櫥橹櫓橼櫞檩檁欢歡欤歟欧歐歼殲殁歿殇殤残殘殒殞殓殮殚殫殡殯殴毆毁毀毂轂毕畢毙斃毡氈毵毿毶𣯶氇氌气氣氢氫氩氬氲氳汇匯汉漢汤湯汹洶沄澐沟溝没沒沣灃沤漚沥瀝沦淪沧滄沨渢沩潙沪滬泞濘泪淚泶澩泷瀧泸瀘泺濼泻瀉泼潑泽澤泾涇洁潔洒灑洼窪浃浹浅淺浆漿浇澆浈湞浉溮浊濁测測浍澮济濟浏瀏浐滻浑渾浒滸浓濃浔潯浕濜涂塗涌湧涚涗涛濤涝澇涞淶涟漣涠潿涡渦涢溳涣渙涤滌润潤涧澗涨漲涩澀淀澱渊淵渌淥渍漬渎瀆渐漸渑澠渔漁渖瀋渗滲温溫游遊湾灣湿溼溁濚溃潰溅濺溆漵溇漊滗潷滚滾滞滯滟灩滠灄满滿滢瀅滤濾滥濫滦灤滨濱滩灘滪澦潆瀠潇瀟潋瀲潍濰潜潛潴瀦澛瀂澜瀾濑瀨濒瀕灏灝灭滅灯燈灵靈灶竈灾災灿燦炀煬炉爐炖燉炜煒炝熗点點炼煉炽熾烁爍烂爛烃烴烛燭烟煙烦煩烧燒烨燁烩燴烫燙烬燼热熱焕煥焖燜焘燾煴熅熏燻爱愛爷爺牍牘牦犛牵牽牺犧犊犢状狀犷獷犸獁犹猶狈狽狝獮狞獰独獨狭狹狮獅狯獪狰猙狱獄狲猻猃獫猎獵猕獼猡玀猪豬猫貓猬蝟献獻獭獺玑璣玙璵玚瑒玛瑪玮瑋环環现現玱瑲玺璽珐琺珑瓏珰璫珲琿琎璡琏璉琐瑣琼瓊瑶瑤瑷璦瑸璸璎瓔瓒瓚瓮甕瓯甌电電画畫畅暢畴疇疖癤疗療疟瘧疠癘疡瘍疬癧疭瘲疮瘡疯瘋疱皰疴痾痈癰痉痙痒癢痖瘂痨癆痪瘓痫癇痴癡瘅癉瘆瘮瘗瘞瘘瘻瘪癟瘫癱瘾癮瘿癭癞癩癣癬癫癲皂皁皑皚皱皺皲皸盏盞盐鹽监監盖蓋盗盜盘盤眍瞘眦眥眬矓睁睜睐睞睑瞼瞆瞶瞒瞞瞩矚矫矯矶磯矾礬矿礦砀碭码碼砖磚砗硨砚硯砜碸砺礪砻礱砾礫础礎硁硜硕碩硖硤硗磽硙磑硚礄确確硵磠碍礙碛磧碜磣碱鹼礼禮祃禡祎禕祢禰祯禎祷禱祸禍禀稟禄祿禅禪离離秃禿秆稈种種秘祕积積称稱秽穢秾穠稆穭税稅稣穌稳穩穑穡穞穭穷窮窃竊窍竅窎窵窑窯窜竄窝窩窥窺窦竇窭窶竖豎竞競笃篤笋筍笔筆笕筧笺箋笼籠笾籩筑築筚篳筛篩筜簹筝箏筹籌筼篔签籤筿篠简簡箓籙箦簀箧篋箨籜箩籮箪簞箫簫篑簣篓簍篮籃篯籛篱籬簖籪籁籟籴糴类類籼秈粜糶粝糲粤粵粪糞粮糧粽糉糁糝糇餱糍餈紧緊絷縶緼縕縆緪纟糹纠糾纡紆红紅纣紂纤纖纥紇约約级級纨紈纩纊纪紀纫紉纬緯纭紜纮紘纯純纰紕纱紗纲綱纳納纴紝纵縱纶綸纷紛纸紙纹紋纺紡纻紵纼紖纽紐纾紓线線绀紺绁紲绂紱练練组組绅紳细細织織终終绉縐绊絆绋紼绌絀绍紹绎繹经經绐紿绑綁绒絨结結绔絝绕繞绖絰绗絎绘繪给給绚絢绛絳络絡绝絕绞絞统統绠綆绡綃绢絹绣繡绤綌绥綏绦絛继繼绨綈绩績绪緒绫綾绬緓续續绮綺绯緋绰綽绱鞝绲緄绳繩维維绵綿绶綬绷繃绸綢绹綯绺綹绻綣综綜绽綻绾綰绿綠缀綴缁緇缂緙缃緗缄緘缅緬缆纜缇緹缈緲缉緝缊縕缋繢缌緦缍綞缎緞缏緶缐線缑緱缒縋缓緩缔締缕縷编編缗緡缘緣缙縉缚縛缛縟缜縝缝縫缞縗缟縞缠纏缡縭缢縊缣縑缤繽缥縹缦縵缧縲缨纓缩縮缪繆缫繅缬纈缭繚缮繕缯繒缰繮缱繾缲繰缳繯缴繳缵纘罂罌网網罗羅罚罰罢罷罴羆羁羈羟羥羡羨群羣翘翹翙翽翚翬耢耮耧耬耸聳耻恥聂聶聋聾职職聍聹联聯聩聵聪聰肃肅肠腸肤膚肮骯肴餚肾腎肿腫胀脹胁脅胆膽胜勝胧朧胨腖胪臚胫脛胶膠脉脈脍膾脏髒脐臍脑腦脓膿脔臠脚腳脱脫脶腡脸臉腊臘腌醃腘膕腭齶腻膩腼靦腽膃腾騰膑臏膻羶臜臢舆輿舣艤舰艦舱艙舻艫艰艱艳豔艺藝节節芈羋芗薌芜蕪芦蘆苁蓯苇葦苈藶苋莧苌萇苍蒼苎苧苏蘇苧薴苹蘋范範茎莖茏蘢茑蔦茔塋茕煢茧繭荆荊荐薦荙薘荚莢荛蕘荜蓽荝萴荞蕎荟薈荠薺荡蕩荣榮荤葷荥滎荦犖荧熒荨蕁荩藎荪蓀荫蔭荬蕒荭葒荮葤药藥莅蒞莱萊莲蓮莳蒔莴萵莶薟获獲莸蕕莹瑩莺鶯莼蓴萚蘀萝蘿萤螢营營萦縈萧蕭萨薩葱蔥蒀蒕蒇蕆蒉蕢蒋蔣蒌蔞蒏醟蓝藍蓟薊蓠蘺蓣蕷蓥鎣蓦驀蔂虆蔷薔蔹蘞蔺藺蔼藹蕰薀蕲蘄蕴蘊薮藪藓蘚藴蘊蘖櫱虏虜虑慮虚虛虫蟲虬虯虮蟣虱蝨虽雖虾蝦虿蠆蚀蝕蚁蟻蚂螞蚃蠁蚕蠶蚝蠔蚬蜆蛊蠱蛎蠣蛏蟶蛮蠻蛰蟄蛱蛺蛲蟯蛳螄蛴蠐蜕蛻蜗蝸蜡蠟蝇蠅蝈蟈蝉蟬蝎蠍蝼螻蝾蠑螀螿螨蟎蟏蠨衅釁衔銜补補衬襯衮袞袄襖袅嫋袆褘袜襪袭襲袯襏装裝裆襠裈褌裢褳裣襝裤褲裥襉褛褸褴襤襕襴见見观觀觃覎规規觅覓视視觇覘览覽觉覺觊覬觋覡觌覿觍覥觎覦觏覯觐覲觑覷觞觴触觸觯觶訚誾詟讋誉譽誊謄讠訁计計订訂讣訃认認讥譏讦訐讧訌讨討让讓讪訕讫訖讬託训訓议議讯訊记記讱訒讲講讳諱讴謳讵詎讶訝讷訥许許讹訛论論讻訩讼訟讽諷设設访訪诀訣证證诂詁诃訶评評诅詛识識诇詗诈詐诉訴诊診诋詆诌謅词詞诎詘诏詔诐詖译譯诒詒诓誆诔誄试試诖詿诗詩诘詰诙詼诚誠诛誅诜詵话話诞誕诟詬诠詮诡詭询詢诣詣诤諍该該详詳诧詫诨諢诩詡诪譸诫誡诬誣语語诮誚误誤诰誥诱誘诲誨诳誑说說诵誦诶誒请請诸諸诹諏诺諾读讀诼諑诽誹课課诿諉谀諛谁誰谂諗调調谄諂谅諒谆諄谇誶谈談谉讅谊誼谋謀谌諶谍諜谎謊谏諫谐諧谑謔谒謁谓謂谔諤谕諭谖諼谗讒谘諮谙諳谚諺谛諦谜謎谝諞谞諝谟謨谠讜谡謖谢謝谣謠谤謗谥諡谦謙谧謐谨謹谩謾谪謫谫譾谬謬谭譚谮譖谯譙谰讕谱譜谲譎谳讞谴譴谵譫谶讖豮豶贝貝贞貞负負贠貟贡貢财財责責贤賢败敗账賬货貨质質贩販贪貪贫貧贬貶购購贮貯贯貫贰貳贱賤贲賁贳貰贴貼贵貴贶貺贷貸贸貿费費贺賀贻貽贼賊贽贄贾賈贿賄赀貲赁賃赂賂赃贓资資赅賅赆贐赇賕赈賑赉賚赊賒赋賦赌賭赍齎赎贖赏賞赐賜赑贔赒賙赓賡赔賠赕賧赖賴赗賵赘贅赙賻赚賺赛賽赜賾赝贗赞贊赟贇赠贈赡贍赢贏赣贛赪赬赵趙赶趕趋趨趱趲趸躉跃躍跄蹌跖蹠跞躒践踐跶躂跷蹺跸蹕跹躚跻躋踌躊踪蹤踬躓踯躑蹑躡蹒蹣蹰躕蹿躥躏躪躜躦躯軀輼轀车車轧軋轨軌轩軒轪軑轫軔转轉轭軛轮輪软軟轰轟轱軲轲軻轳轤轴軸轵軹轶軼轷軤轸軫轹轢轺軺轻輕轼軾载載轾輊轿轎辀輈辁輇辂輅较較辄輒辅輔辆輛辇輦辈輩辉輝辊輥辋輞辌輬辍輟辎輜辏輳辐輻辑輯辒轀输輸辔轡辕轅辖轄辗輾辘轆辙轍辚轔辞辭辟闢辩辯辫辮边邊辽遼达達迁遷过過迈邁运運还還这這进進远遠违違连連迟遲迩邇迳逕迹跡适適选選逊遜递遞逦邐逻邏遗遺遥遙邓鄧邝鄺邬鄔邮郵邹鄒邺鄴邻鄰郁鬱郏郟郐鄶郑鄭郓鄆郦酈郧鄖郸鄲酂酇酝醞酦醱酱醬酽釅酾釃酿釀醖醞采採释釋里裏鉴鑑銮鑾錾鏨钅釒钆釓钇釔针針钉釘钊釗钋釙钌釕钍釷钎釺钏釧钐釤钑鈒钒釩钓釣钔鍆钕釹钖鍚钗釵钘鈃钙鈣钚鈈钛鈦钜鉅钝鈍钞鈔钟鍾钠鈉钡鋇钢鋼钣鈑钤鈐钥鑰钦欽钧鈞钨鎢钩鉤钪鈧钫鈁钬鈥钭鈄钮鈕钯鈀钰鈺钱錢钲鉦钳鉗钴鈷钵鉢钶鈳钷鉕钸鈽钹鈸钺鉞钻鑽钼鉬钽鉭钾鉀钿鈿铀鈾铁鐵铂鉑铃鈴铄鑠铅鉛铆鉚铇鉋铈鈰铉鉉铊鉈铋鉍铌鈮铍鈹铎鐸铏鉶铐銬铑銠铒鉺铓鋩铔錏铕銪铖鋮铗鋏铘鋣铙鐃铚銍铛鐺铜銅铝鋁铞銱铟銦铠鎧铡鍘铢銖铣銑铤鋌铥銩铦銛铧鏵铨銓铩鎩铪鉿铫銚铬鉻铭銘铮錚铯銫铰鉸铱銥铲鏟铳銃铴鐋铵銨银銀铷銣铸鑄铹鐒铺鋪铻鋙铼錸铽鋱链鏈铿鏗销銷锁鎖锂鋰锃鋥锄鋤锅鍋锆鋯锇鋨锈鏽锉銼锊鋝锋鋒锌鋅锍鋶锎鐦锏鐧锐銳锑銻锒鋃锓鋟锔鋦锕錒锖錆锗鍺锘鍩错錯锚錨锛錛锜錡锝鍀锞錁锟錕锠錩锡錫锢錮锣鑼锤錘锥錐锦錦锧鑕锨鍁锩錈锪鍃锫錇锬錟锭錠键鍵锯鋸锰錳锱錙锲鍥锳鍈锴鍇锵鏘锶鍶锷鍔锸鍤锹鍬锺鍾锻鍛锼鎪锽鍠锾鍰锿鎄镀鍍镁鎂镂鏤镃鎡镄鐨镅鎇镆鏌镇鎮镈鎛镉鎘镊鑷镋钂镌鐫镍鎳镎鎿镏鎦镐鎬镑鎊镒鎰镓鎵镔鑌镕鎔镖鏢镗鏜镘鏝镙鏍镚鏰镛鏞镜鏡镝鏑镞鏃镟鏇镠鏐镡鐔镢钁镣鐐镤鏷镥鑥镦鐓镧鑭镨鐠镩鑹镪鏹镫鐙镬鑊镭鐳镮鐶镯鐲镰鐮镱鐿镲鑔镳鑣镴鑞镵鑱镶鑲长長门門闩閂闪閃闫閆闬閈闭閉问問闯闖闰閏闱闈闲閒闳閎间間闵閔闶閌闷悶闸閘闹鬧闺閨闻聞闼闥闽閩闾閭闿闓阀閥阁閣阂閡阃閫阄鬮阅閱阆閬阇闍阈閾阉閹阊閶阋鬩阌閿阍閽阎閻阏閼阐闡阑闌阒闃阓闠阔闊阕闋阖闔阗闐阘闒阙闕阚闞阛闤队隊阳陽阴陰阵陣阶階际際陆陸陇隴陈陳陉陘陕陝陦隯陧隉陨隕险險随隨隐隱隶隸隽雋难難雇僱雏雛雠讎雳靂雾霧霁霽霉黴霡霢霭靄靓靚靔靝静靜靥靨鞑韃鞒鞽鞯韉鞲韝韦韋韧韌韨韍韩韓韪韙韫韞韬韜韵韻页頁顶頂顷頃顸頇项項顺順须須顼頊顽頑顾顧顿頓颀頎颁頒颂頌颃頏预預颅顱领領颇頗颈頸颉頡颊頰颋頲颌頜颍潁颎熲颏頦颐頤频頻颒頮颓頹颔頷颕頴颖穎颗顆题題颙顒颚顎颛顓颜顏额額颞顳颟顢颠顛颡顙颢顥颣纇颤顫颥顬颦顰颧顴风風飏颺飐颭飑颮飒颯飓颶飔颸飕颼飖颻飗飀飘飄飙飆飚飈飞飛飨饗餍饜饣飠饤飣饥飢饦飥饧餳饨飩饩餼饪飪饫飫饬飭饭飯饮飲饯餞饰飾饱飽饲飼饳飿饴飴饵餌饶饒饷餉饸餄饹餎饺餃饻餏饼餅饽餑饾餖饿餓馀餘馁餒馂餕馃餜馄餛馅餡馆館馇餷馈饋馉餶馊餿馋饞馌饁馍饃馎餺馏餾馐饈馑饉馒饅馓饊馔饌馕饢马馬驭馭驮馱驯馴驰馳驱驅驲馹驳駁驴驢驵駔驶駛驷駟驸駙驹駒驺騶驻駐驼駝驽駑驾駕驿驛骀駘骁驍骂罵骃駰骄驕骅驊骆駱骇駭骈駢骉驫骊驪骋騁验驗骍騂骎駸骏駿骐騏骑騎骒騍骓騅骔騌骕驌骖驂骗騙骘騭骙騤骚騷骛騖骜驁骝騮骞騫骟騸骠驃骡騾骢驄骣驏骤驟骥驥骦驦骧驤髅髏髋髖髌髕鬓鬢鬶鬹魇魘魉魎鱼魚鱽魛鱾魢鱿魷鲀魨鲁魯鲂魴鲃䰾鲄魺鲅鮁鲆鮃鲇鮎鲈鱸鲉鮋鲊鮓鲋鮒鲌鮊鲍鮑鲎鱟鲏鮍鲐鮐鲑鮭鲒鮚鲓鮳鲔鮪鲕鮞鲖鮦鲗鰂鲘鮜鲙鱠鲚鱭鲛鮫鲜鮮鲝鮺鲞鯗鲟鱘鲠鯁鲡鱺鲢鰱鲣鰹鲤鯉鲥鰣鲦鰷鲧鯀鲨鯊鲩鯇鲪鮶鲫鯽鲬鯒鲭鯖鲮鯪鲯鯕鲰鯫鲱鯡鲲鯤鲳鯧鲴鯝鲵鯢鲶鯰鲷鯛鲸鯨鲹鰺鲺鯴鲻鯔鲼鱝鲽鰈鲾鰏鲿鱨鳀鯷鳁鰮鳂鰃鳃鰓鳄鱷鳅鰍鳆鰒鳇鰉鳈鰁鳉鱂鳊鯿鳋鰠鳌鰲鳍鰭鳎鰨鳏鰥鳐鰩鳑鰟鳒鰜鳓鰳鳔鰾鳕鱈鳖鱉鳗鰻鳘鰵鳙鱅鳚䲁鳛鰼鳜鱖鳝鱔鳞鱗鳟鱒鳠鱯鳡鱤鳢鱧鳣鱣鳤䲘鸟鳥鸠鳩鸡雞鸢鳶鸣鳴鸤鳲鸥鷗鸦鴉鸧鶬鸨鴇鸩鴆鸪鴣鸫鶇鸬鸕鸭鴨鸮鴞鸯鴦鸰鴒鸱鴟鸲鴝鸳鴛鸴鷽鸵鴕鸶鷥鸷鷙鸸鴯鸹鴰鸺鵂鸻鴴鸼鵃鸽鴿鸾鸞鸿鴻鹀鵐鹁鵓鹂鸝鹃鵑鹄鵠鹅鵝鹆鵒鹇鷳鹈鵜鹉鵡鹊鵲鹋鶓鹌鵪鹍鵾鹎鵯鹏鵬鹐鵮鹑鶉鹒鶊鹓鵷鹔鷫鹕鶘鹖鶡鹗鶚鹘鶻鹙鶖鹚鷀鹛鶥鹜鶩鹝鷊鹞鷂鹟鶲鹠鶹鹡鶺鹢鷁鹣鶼鹤鶴鹥鷖鹦鸚鹧鷓鹨鷚鹩鷯鹪鷦鹫鷲鹬鷸鹭鷺鹮䴉鹯鸇鹰鷹鹱鸌鹲鸏鹳鸛鹴鸘鹾鹺麦麥麸麩麹麴麺麪麽麼黄黃黉黌黡黶黩黷黪黲黾黽鼋黿鼌鼂鼍鼉鼹鼴齐齊齑齏齿齒龀齔龁齕龂齗龃齟龄齡龅齙龆齠龇齜龈齦龉齬龊齪龋齲龌齷龙龍龚龔龛龕龟龜鿎䃮鿏䥑鿒鿓鿔鎶𠀾𠁞𠆲儣𠆿𠌥𠇹俓𠉂㒓𠉗𠏢𠋆儭𠚳𠠎𠛅剾𠛆𠞆𠛾𪟖𠡠勑𠮶嗰𠯟哯𠯠噅𠰱㘉𠰷嚧𠱞囃𠲥𡅏𠴛𡃕𠴢𡄔𠵸𡄣𠵾㗲𡋀𡓾𡋗𡑭𡋤壗𡍣𡔖𡒄壈𡝠㜷𡞋㜗𡞱㜢𡠟孎𡥧孻𡭜𡮉𡭬𡮣𡳃𡳳𡳒𦘧𡶴嵼𡸃𡽗𡺃嶈𡺄嶘𢋈㢝𢗓㦛𢘙𢤱𢘝𢣚𢘞𢣭𢙏愻𢙐憹𢙑𢠼𢙒憢𢙓懀𢛯㦎𢠁懎𢢐𤢻𢧐戰𢫊𢷮𢫞𢶫𢫬摋𢬍擫𢬦𢹿𢭏擣𢽾斅𣃁斸𣆐曥𣈣𣋋𣍨𦢈𣍯腪𣍰脥𣎑臗𣏢槫𣐕桱𣐤欍𣑶𣠲𣒌楇𣓿橯𣔌樤𣗊樠𣗋欓𣗙㰙𣘐㯤𣘓𣞻𣘴檭𣘷𣝕𣚚欘𣞎𣠩𣨼殢𣭤𣯴𣯣𣯩𣱝氭𣲗湋𣲘潕𣳆㵗𣶩澅𣶫𣿉𣶭𪷓𣷷𤅶𣸣濆𣺼灙𣺽𤁣𣽷瀃𤆡熓𤆢㷍𤇃爄𤇄熌𤇭爖𤇹熚𤈶熉𤈷㷿𤊀𤒎𤊰𤓩𤋏熡𤎺𤓎𤎻𤑳𤙯𤛮𤝢𤢟𤞃獩𤞤玁𤠋㺏𤦀瓕𤩽瓛𤳄𤳸𤶊癐𤶧𤸫𤻊㿗𤽯㿧𤾀皟𤿲麬𥁢䀉𥅘𥌃𥅴䀹𥅿𥊝𥆧瞤𥇢䁪𥎝䂎𥐟礒𥐯𥖅𥐰𥕥𥐻碙𥞦𥞵𥧂𥨐𥩟竚𥩺𥪂𥫣籅𥬀䉙𥬞籋𥬠篘𥭉𥵊𥮋𥸠𥮜䉲𥮾篸𥱔𥵃𥹥𥼽𥺅䊭𥺇𥽖𦈈𥿊𦈉緷𦈋綇𦈌綀𦈎繟𦈏緍𦈐縺𦈑緸𦈒𦂅𦈓䋿𦈔縎𦈕緰𦈖䌈𦈗𦃄𦈘䌋𦈙䌰𦈚縬𦈛繓𦈜䌖𦈝繏𦈞䌟𦈟䌝𦈠䌥𦈡繻𦍠䍽𦛨朥𦝼膢𦟗𦣎𦨩𦪽𦰏蓧𦰴䕳𦶟爇𦶻𦾟𦻕蘟𧉐𧕟𧉞䗿𧌥𧎈𧏖蠙𧏗蠀𧑏蠾𧒭𧔥𧜭䙱𧝝襰𧝧𧟀𧮪詀𧳕𧳟𧹑䞈𧹒買𧹓𧶔𧹔賬𧹕䝻𧹖賟𧹗贃𧿈𨇁𨀁躘𨀱𨄣𨁴𨅍𨂺𨈊𨄄𨈌𨅛䠱𨅫𨇞𨅬躝𨉗軉𨐅軗𨐆𨊻𨐇𨏠𨐈輄𨐉𨎮𨐊𨏥𨑹䢨𨟳𨣞𨠨𨣧𨡙𨢿𨡺𨣈𨤰𨤻𨰾鎷𨰿釳𨱀𨥛𨱁鈠𨱂鈋𨱃鈲𨱄鈯𨱅鉁𨱆龯𨱇銶𨱈鋉𨱉鍄𨱊𨧱𨱋錂𨱌鏆𨱍鎯𨱎鍮𨱏鎝𨱐𨫒𨱑鐄𨱒鏉𨱓鐎𨱔鐏𨱕𨮂𨱖䥩𨷿䦳𨸀𨳕𨸁𨳑𨸂閍𨸃閐𨸄䦘𨸅𨴗𨸆𨵩𨸇𨵸𨸉𨶀𨸊𨶏𨸋𨶲𨸌𨶮𨸎𨷲𨸘𨽏𨸟䧢𩏼䪏𩏽𩏪𩏾𩎢𩏿䪘𩐀䪗𩓋顂𩖕𩓣𩖖顃𩖗䫴𩙥颰𩙦𩗀𩙧䬞𩙨𩘹𩙩𩘀𩙪颷𩙫颾𩙬𩘺𩙭𩘝𩙮䬘𩙯䬝𩙰𩙈𩟿𩚛𩠀𩚥𩠁𩚵𩠂𩛆𩠃𩛩𩠅𩟐𩠆𩜦𩠇䭀𩠈䭃𩠉𩜇𩠊𩜵𩠋𩝔𩠌餸𩠎𩞄𩠏𩞦𩠠𩠴𩡖𩡣𩧦𩡺𩧨駎𩧩𩤊𩧪䮾𩧫駚𩧬𩢡𩧭䭿𩧮𩢾𩧯驋𩧰䮝𩧱𩥉𩧲駧𩧳𩢸𩧴駩𩧵𩢴𩧶𩣏𩧸𩣫𩧺駶𩧻𩣵𩧼𩣺𩧿䮠𩨀騔𩨁䮞𩨂驄𩨃騝𩨄騪𩨅𩤸𩨆𩤙𩨇䮫𩨈騟𩨉𩤲𩨊騚𩨋𩥄𩨌𩥑𩨍𩥇𩨎龭𩨏䮳𩨐𩧆𩩈䯤𩬣𩭙𩬤𩰀𩭹鬖𩯒𩯳𩰰𩰹𩲒𩳤𩴌𩴵𩽹魥𩽺𩵩𩽻𩵹𩽼鯶𩽽𩶱𩽾鮟𩽿𩶰𩾁鯄𩾂䲖𩾃鮸𩾄𩷰𩾅𩸃𩾆𩸦𩾇鯱𩾈䱙𩾊䱬𩾋䱰𩾌鱇𩾎𩽇𪉂䲰𪉃鳼𪉄𩿪𪉅𪀦𪉆鴲𪉈鴜𪉉𪁈𪉊鷨𪉋𪀾𪉌𪁖𪉍鵚𪉎𪂆𪉏𪃏𪉐𪃍𪉑鷔𪉒𪄕𪉔𪄆𪉕𪇳𪎈䴬𪎉麲𪎊麨𪎋䴴𪎌麳𪑅䵳𪔭𪔵𪚏𪘀𪚐𪘯𪜎𠿕𪞝凙𪟎㔋𪟝勣𪠀𧷎𪠟㓄𪠡𠬙𪠳唓𪠵㖮𪠸嚛𪠺𠽃𪠽噹𪡀嘺𪡃嘪𪡋噞𪡏嗹𪡛㗿𪡞嘳𪡺𡃄𪢌㘓𪢐𡃤𪢒𡂡𪢕嚽𪢖𡅯𪢠囒𪢮圞𪢸墲𪣆埬𪣒堚𪣻塿𪤄𡓁𪤚壣𪥠𧹈𪥫孇𪥰嬣𪥿嬻𪧀孾𪧘寠𪨊㞞𪨗屩𪨧崙𪨩𡸗𪨶輋𪨷巗𪨹𡹬𪩇㟺𪩎巊𪩘巘𪩛𡿖𪩷幝𪩸幩𪪏廬𪪑㢗𪪞廧𪪴𢍰𪪼彃𪫌徿𪫡𢤩𪫷㦞𪫺憸𪬚𢣐𪬯𢤿𪭝𢯷𪭢摐𪭧擟𪭯𢶒𪭵掚𪭾撊𪮃㨻𪮋㩋𪮖撧𪮳𢺳𪮶攋𪯋㪎𪰶曊𪱥膹𪱷梖𪲎櫅𪲔欐𪲛檵𪲮櫠𪳍欇𪳗𣜬𪴙欑𪵑毊𪵣霼𪵱濿𪶄溡𪶒𤄷𪶮𣽏𪷍㵾𪷽灒𪸕熂𪸩煇𪹀𤑹𪹠𤓌𪹳爥𪹹𤒻𪺣𤘀𪺪𤜆𪺭犞𪺷獊𪺸𤠮𪺻㺜𪺽猌𪻐瑽𪻨瓄𪻲瑻𪻺璝𪼋㻶𪼴𤬅𪽈畼𪽝𤳷𪽪痮𪽭𤷃𪽮㿖𪽴𤺔𪽷瘱𪾔盨𪾢睍𪾣眝𪾦矑𪾸矉𪿊𥏝𪿞𥖲𪿫礮𪿵𥗇𫀌𥜰𫀓𥜐𫀨䅐𫀬䅳𫀮𥢷𫁂䆉𫁟竱𫁡鴗𫁱𥶽𫁲䉑𫁳𥯤𫁷䉶𫁺𥴼𫂃簢𫂆簂𫂈䉬𫂖𥴨𫂿𥻦𫃗𩏷𫄙糺𫄚䊺𫄛紟𫄜䋃𫄝𥾯𫄞䋔𫄟絁𫄠絙𫄡絧𫄢絥𫄣繷𫄤繨𫄥纚𫄦𦀖𫄧綖𫄨絺𫄩䋦𫄪𦅇𫄫綟𫄬緤𫄭緮𫄮䋼𫄯𦃩𫄰縍𫄱繬𫄲縸𫄳縰𫄴繂𫄵𦅈𫄶繈𫄷繶𫄸纁𫄹纗𫅅䍤𫅗羵𫅥𦒀𫅭䎙𫅼𦔖𫆏聻𫆝𦟼𫆫𦡝𫇘𦧺𫇛艣𫇪𦱌𫇭蔿𫇴蒭𫇽蕽𫈉蕳𫈎葝𫈟蔯𫈵蕝𫉁薆𫉄藷𫊪䗅𫊮蠦𫊸蟜𫊹𧒯𫊻蟳𫋇蟂𫋌蟘𫋲䙔𫋷襗𫋹襓𫋻襘𫌀襀𫌇襵𫌋𧞫𫌨覼𫌪覛𫌫𧡴𫌬𧢄𫌭覹𫌯䚩𫍐𧭹𫍙訑𫍚訞𫍛訜𫍜詓𫍝諫𫍞𧦝𫍟𧦧𫍠䛄𫍡詑𫍢譊𫍣詷𫍤譑𫍥誂𫍦譨𫍧誺𫍨誫𫍩諣𫍪誋𫍫䛳𫍬誷𫍭𧩕𫍮誳𫍯諴𫍰諰𫍱諯𫍲謏𫍳諥𫍴謱𫍵謸𫍶𧩼𫍷謉𫍸謆𫍹謯𫍺𧫝𫍻譆𫍼𧬤𫍽譞𫍾𧭈𫍿譾𫎆豵𫎌貗𫎦贚𫎧䝭𫎨𧸘𫎩賝𫎪䞋𫎫贉𫎬贑𫎭䞓𫎱䟐𫎳䟆𫎸𧽯𫎺䟃𫏃䠆𫏆蹳𫏋蹻𫏌𨂐𫏐蹔𫏑𨇽𫏕𨆪𫏞𨇰𫏨𨇤𫐄軏𫐅軕𫐆轣𫐇軜𫐈軷𫐉軨𫐊軬𫐋𨎌𫐌軿𫐍𨌈𫐎輢𫐏輖𫐐輗𫐑輨𫐒輷𫐓輮𫐔𨍰𫐕轊𫐖轇𫐗轐𫐘轗𫐙轠𫐷遱𫑘鄟𫑡鄳𫑷醶𫓥釟𫓦釨𫓧鈇𫓨鈛𫓩鏦𫓪鈆𫓫𨥟𫓬鉔𫓭鉠𫓮𨪕𫓯銈𫓰銊𫓱鐈𫓲銁𫓳𨰋𫓴鉾𫓵鋠𫓶鋗𫓷𫒡𫓸錽𫓹錤𫓺鐪𫓻錜𫓼𨨛𫓽錝𫓾錥𫓿𨨢𫔀鍊𫔁鐼𫔂鍉𫔃𨰲𫔄鍒𫔅鎍𫔆䥯𫔇鎞𫔈鎙𫔉𨰃𫔊鏥𫔋䥗𫔌鏾𫔍鐇𫔎鐍𫔏𨬖𫔐𨭸𫔑𨭖𫔒𨮳𫔓𨯟𫔔鑴𫔕𨰥𫔖𨲳𫔭開𫔮閒𫔯閗𫔰閞𫔲𨴹𫔴閵𫔵䦯𫔶闑𫔽𨼳𫕚𩀨𫕥霣𫕨𩅙𫖃靧𫖅䪊𫖇鞾𫖑𩎖𫖒韠𫖓𩏂𫖔韛𫖕韝𫖖𩏠𫖪𩑔𫖫䪴𫖬䪾𫖭𩒎𫖮顗𫖯頫𫖰䫂𫖱䫀𫖲䫟𫖳頵𫖴𩔳𫖵𩓥𫖶顅𫖷𩔑𫖸願𫖹顣𫖺䫶𫗇䫻𫗈𩗓𫗉𩗴𫗊䬓𫗋飋𫗚𩟗𫗞飦𫗟䬧𫗠餦𫗡𩚩𫗢飵𫗣飶𫗤𩛌𫗥餫𫗦餔𫗧餗𫗨𩛡𫗩饠𫗪餧𫗫餬𫗬餪𫗭餵𫗮餭𫗯餱𫗰䭔𫗱䭑𫗳𩝽𫗴饘𫗵饟𫘛馯𫘜馼𫘝駃𫘞駞𫘟駊𫘠駤𫘡駫𫘣駻𫘤騃𫘥騉𫘦騊𫘧騄𫘨騠𫘩騜𫘪騵𫘫騴𫘬騱𫘭騻𫘮䮰𫘯驓𫘰驙𫘱驨𫘽鬠𫙂𩯁𫚈鱮𫚉魟𫚊鰑𫚋鱄𫚌魦𫚍魵𫚎𩶁𫚏䱁𫚐䱀𫚑鮅𫚒鮄𫚓鮤𫚔鮰𫚕鰤𫚖鮆𫚗鮯𫚘𩻮𫚙鯆𫚚鮿𫚛鮵𫚜䲅𫚝𩸄𫚞鯬𫚟𩸡𫚠䱧𫚡鯞𫚢鰋𫚣鯾𫚤鰦𫚥鰕𫚦鰫𫚧鰽𫚨𩻗𫚩𩻬𫚪鱊𫚫鱢𫚬𩼶𫚭鱲𫛚鳽𫛛鳷𫛜鴀𫛝鴅𫛞鴃𫛟鸗𫛠𩿤𫛡鴔𫛢鸋𫛣鴥𫛤鴐𫛥鵊𫛦鴮𫛧𪀖𫛨鵧𫛩鴳𫛪鴽𫛫鶰𫛬䳜𫛭鵟𫛮䳤𫛯鶭𫛰䳢𫛱鵫𫛲鵰𫛳鵩𫛴鷤𫛵鶌𫛶鶒𫛷鶦𫛸鶗𫛹𪃧𫛺䳧𫛻𪃒𫛼䳫𫛽鷅𫛾𪆷𫜀鷐𫜁鷩𫜂𪅂𫜃鷣𫜄鷷𫜅䴋𫜊𪉸𫜑麷𫜒䴱𫜓𪌭𫜔䴽𫜕𪍠𫜙䵴𫜟𪓰𫜨䶕𫜩齧𫜪齩𫜫𫜦𫜬齰𫜭齭𫜮齴𫜯𪙏𫜰齾𫜲龓𫜳䶲𫝈㑮𫝋𠐊𫝦㛝𫝧㜐𫝨媈𫝩嬦𫝪𡟫𫝫婡𫝬嬇𫝭孆𫝮孄𫝵嶹𫞅𦠅𫞗潣𫞚澬𫞛㶆𫞝灍𫞠爧𫞡爃𫞢𤛱𫞣㹽𫞥珼𫞦璾𫞧𤩂𫞨璼𫞩璊𫞷𥢶𫟃絍𫟄綋𫟅綡𫟆緟𫟇𦆲𫟑䖅𫟕䕤𫟞訨𫟟詊𫟠譂𫟡誴𫟢䜖𫟤䡐𫟥䡩𫟦䡵𫟫𨞺𫟬𨟊𫟲釚𫟳釲𫟴鈖𫟵鈗𫟶銏𫟷鉝𫟸鉽𫟹鉷𫟺䤤𫟻銂𫟼鐽𫟽𨧰𫟾𨩰𫟿鎈𫠀䥄𫠁鑉𫠂閝𫠅韚𫠆頍𫠇𩖰𫠈䫾𫠊䮄𫠋騼𫠌𩦠𫠏𩵦𫠐魽𫠑䱸𫠒鱆𫠖𩿅𫠜齯𫢸僤𫧃𣍐𫧮𪋿𫫇噁𫬐㘔𫭟塸𫭢埨𫭼𡑍𫮃墠𫰛娙𫵷㠣𫶇嵽𫷷廞𫸩彄𬀩暐𬀪晛𬂩梜𬃊櫍𬇕澫𬇙浿𬇹漍𬉼熰𬊈燖𬊤燀𬍛瓅𬍡璗𬍤璕𬒈礐𬒗𥗽𬕂篢𬘓紃𬘘紞𬘡絪𬘩綎𬘫綄𬘬綪𬘭綝𬘯綧𬙂縯𬙊纆𬙋纕𬜬蔄𬜯䓣𬞟蘋𬟁虉𬟽蝀𬣙訏𬣞詝𬣡諓𬣳詪𬤇諲𬤊諟𬤝譓𬨂軝𬨎輶𬩽鄩𬪩醲𬬩釴𬬭錀𬬮鋹𬬱釿𬬸鉥𬬹鉮𬬻鑪𬬿鉊𬭁鉧𬭊𨧀𬭎鋐𬭚錞𬭛𨨏𬭤鍭𬭩鎓𬭬鏏𬭭鏚𬭯䥕𬭳𨭎𬭶𨭆𬭸鏻𬭼鐩𬮱闉𬮿隑𬯀隮𬯎隤𬱖頔𬱟頠𬳵駓𬳶駉𬳽駪𬳿駼𬴂騑𬴃騞𬴊驎𬶋鮈𬶍鮀𬶏鮠𬶐鮡𬶟鯻𬶠鰊𬶨鱀𬶭鰶𬶮鱚𬷕鵏𬸘鶠𬸚鸑𬸣鶱𬸦鷟𬸪鷭𬸯鷿𬹼齘𬺈齮𬺓齼𰬸繐𰰨菕𰶎譅𰻝𰻞𰾄鋂𰾭鑀𱊜𪈼";
-const T2S_PAIRS = "㑯㑔㑳㑇㑶㐹㓨刾㗲𠵾㘚㘎㜄㚯㜏㛣㜢𡞱㠏㟆㠣𫵷㥮㤘㩜㨫㩳㧐㩵擜㺏𤠋䁪𥇢䁻䀥䃮鿎䊷䌶䋙䌺䋚䌻䋹䌿䋻䌾䍦䍠䎱䎬䓣𬜯䙡䙌䜀䜧䝼䞍䡵𫟦䥇䦂䥑鿏䥕𬭯䥱䥾䦛䦶䦟䦷䧢𨸟䮄𫠊䯀䯅䰾鲃䱷䲣䱽䲝䲁鳚䲘鳤䴉鹮丟丢並并乾干亂乱亙亘亞亚佇伫佈布佔占併并來来侖仑侶侣侷局俁俣係系俔伣俠侠俥伡俬私倀伥倆俩倈俫倉仓個个們们倖幸倫伦倲㑈偉伟偑㐽側侧偵侦偽伪傌㐷傑杰傖伧傘伞備备傢家傭佣傯偬傳传傴伛債债傷伤傾倾僂偻僅仅僉佥僑侨僕仆僞伪僤𫢸僥侥僨偾僱雇價价儀仪儁俊儂侬億亿儈侩儉俭儎傤儐傧儔俦儕侪儘尽償偿優优儲储儷俪儸㑩儺傩儻傥儼俨兇凶兌兑兒儿兗兖內内兩两冊册冑胄冪幂凈净凍冻凜凛凱凯別别刪删剄刭則则剋克剎刹剗刬剛刚剝剥剮剐剴剀創创剷铲劃划劄札劇剧劉刘劊刽劌刿劍剑劏㓥劑剂劚㔉勁劲動动務务勛勋勝胜勞劳勢势勣𪟝勩勚勱劢勳勋勵励勸劝勻匀匭匦匯汇匱匮區区協协卹恤卻却卽即厙厍厠厕厤历厭厌厲厉厴厣參参叄叁叢丛吒咤吳吴吶呐呂吕咼呙員员唄呗唸念問问啓启啞哑啟启啢唡喎㖞喚唤喪丧喫吃喬乔單单喲哟嗆呛嗇啬嗊唝嗎吗嗚呜嗩唢嗰𠮶嗶哔嘆叹嘍喽嘓啯嘔呕嘖啧嘗尝嘜唛嘩哗嘮唠嘯啸嘰叽嘵哓嘸呒嘽啴噁恶噓嘘噚㖊噝咝噠哒噥哝噦哕噯嗳噲哙噴喷噸吨噹当嚀咛嚇吓嚌哜嚐尝嚕噜嚙啮嚥咽嚦呖嚧𠰷嚨咙嚮向嚲亸嚳喾嚴严嚶嘤囀啭囁嗫囂嚣囅冁囈呓囉啰囌苏囑嘱囪囱圇囵國国圍围園园圓圆圖图團团垻坝埡垭埨𫭢埰采執执堅坚堊垩堖垴堝埚堯尧報报場场塊块塋茔塏垲塒埘塗涂塚冢塢坞塤埙塵尘塸𫭟塹堑塿𪣻墊垫墜坠墠𫮃墮堕墰坛墳坟墶垯墻墙墾垦壇坛壋垱壎埙壓压壗𡋤壘垒壙圹壚垆壜坛壞坏壟垄壠垅壢坜壩坝壪塆壯壮壺壶壼壸壽寿夠够夢梦夥伙夾夹奐奂奧奥奩奁奪夺奬奖奮奋奼姹妝妆姍姗姦奸娙𫰛娛娱婁娄婦妇婭娅媧娲媯妫媰㛀媼媪媽妈嫋袅嫗妪嫵妩嫺娴嫻娴嫿婳嬀妫嬃媭嬈娆嬋婵嬌娇嬙嫱嬡嫒嬤嬷嬪嫔嬰婴嬸婶孃娘孋㛤孌娈孫孙學学孻𡥧孿孪宮宫寀采寢寝實实寧宁審审寫写寬宽寵宠寶宝將将專专尋寻對对導导尷尴屆届屍尸屓屃屜屉屢屡層层屨屦屬属岡冈峯峰峴岘島岛峽峡崍崃崑昆崗岗崙仑崢峥崬岽嵐岚嵗岁嵽𫶇嵾㟥嶁嵝嶄崭嶇岖嶔嵚嶗崂嶠峤嶢峣嶧峄嶨峃嶮崄嶸嵘嶺岭嶼屿嶽岳巋岿巒峦巔巅巖岩巘𪩘巰巯巹卺帥帅師师帳帐帶带幀帧幃帏幓㡎幗帼幘帻幟帜幣币幫帮幬帱幷并幹干幾几庫库廁厕廂厢廄厩廈厦廎庼廕荫廚厨廝厮廞𫷷廟庙廠厂廡庑廢废廣广廩廪廬庐廳厅弒弑弔吊弳弪張张強强彄𫸩彆别彈弹彌弥彎弯彔录彙汇彠彟彥彦彫雕彲彨彿佛後后徑径從从徠徕復复徵征徹彻恆恒恥耻悅悦悞悮悵怅悶闷悽凄惡恶惱恼惲恽惻恻愛爱愜惬愨悫愴怆愷恺愾忾慄栗態态慍愠慘惨慚惭慟恸慣惯慤悫慪怄慫怂慮虑慳悭慶庆慺㥪慼戚慾欲憂忧憊惫憐怜憑凭憒愦憖慭憚惮憤愤憫悯憮怃憲宪憶忆懇恳應应懌怿懍懔懞蒙懟怼懣懑懤㤽懨恹懲惩懶懒懷怀懸悬懺忏懼惧懾慑戀恋戇戆戔戋戧戗戩戬戰战戱戯戲戏戶户扞捍拋抛拚拼挩捝挱挲挾挟捨舍捫扪捱挨捲卷掃扫掄抡掆㧏掗挜掙挣掛挂採采揀拣揚扬換换揮挥揯搄損损搖摇搗捣搧扇搵揾搶抢摑掴摜掼摟搂摯挚摳抠摶抟摺折摻掺撈捞撏挦撐撑撓挠撝㧑撟挢撣掸撥拨撫抚撲扑撳揿撻挞撾挝撿捡擁拥擄掳擇择擊击擋挡擓㧟擔担據据擠挤擡抬擣捣擬拟擯摈擰拧擱搁擲掷擴扩擷撷擺摆擻擞擼撸擽㧰擾扰攄摅攆撵攏拢攔拦攖撄攙搀攛撺攜携攝摄攢攒攣挛攤摊攪搅攬揽敎教敓敚敗败敘叙敵敌數数斂敛斃毙斆敩斕斓斬斩斷断於于旂旗旣既昇升時时晉晋晛𬀪晝昼暈晕暉晖暐𬀩暘旸暢畅暫暂曄晔曆历曇昙曉晓曏向曖暧曠旷曥𣆐曨昽曬晒書书會会朥𦛨朧胧朮术東东枴拐柵栅柺拐査查桱𣐕桿杆梔栀梘枧梜𬂩條条梟枭梲棁棄弃棊棋棖枨棗枣棟栋棡㭎棧栈棲栖棶梾椏桠椲㭏楊杨楓枫楨桢業业極极榘矩榦干榪杩榮荣榲榅榿桤構构槍枪槓杠槤梿槧椠槨椁槮椮槳桨槶椢槼椝樁桩樂乐樅枞樑梁樓楼標标樞枢樢㭤樣样樧榝樫㭴樳桪樸朴樹树樺桦樿椫橈桡橋桥機机橢椭橫横橯𣓿檁檩檉柽檔档檜桧檟槚檢检檣樯檮梼檯台檳槟檸柠檻槛櫃柜櫍𬃊櫓橹櫚榈櫛栉櫝椟櫞橼櫟栎櫥橱櫧槠櫨栌櫪枥櫫橥櫬榇櫱蘖櫳栊櫸榉櫻樱欄栏欅榉權权欏椤欒栾欓𣗋欖榄欞棂欽钦歎叹歐欧歟欤歡欢歲岁歷历歸归歿殁殘残殞殒殤殇殨㱮殫殚殭僵殮殓殯殡殰㱩殲歼殺杀殻壳殼壳毀毁毆殴毿毵氂牦氈毡氌氇氣气氫氢氬氩氳氲氾泛汎泛汙污決决沒没沖冲況况泝溯洩泄洶汹浹浃浿𬇙涇泾涗涚涼凉淒凄淚泪淥渌淨净淩凌淪沦淵渊淶涞淺浅渙涣減减渢沨渦涡測测渾浑湊凑湋𣲗湞浈湧涌湯汤溈沩準准溝沟溫温溮浉溳涢溼湿滄沧滅灭滌涤滎荥滙汇滬沪滯滞滲渗滷卤滸浒滻浐滾滚滿满漁渔漊溇漍𬇹漚沤漢汉漣涟漬渍漲涨漵溆漸渐漿浆潁颍潑泼潔洁潕𣲘潙沩潚㴋潛潜潤润潯浔潰溃潷滗潿涠澀涩澆浇澇涝澐沄澗涧澠渑澤泽澦滪澩泶澫𬇕澮浍澱淀澾㳠濁浊濃浓濄㳡濆𣸣濕湿濘泞濚溁濛蒙濜浕濟济濤涛濧㳔濫滥濰潍濱滨濺溅濼泺濾滤瀂澛瀅滢瀆渎瀇㲿瀉泻瀋沈瀏浏瀕濒瀘泸瀝沥瀟潇瀠潆瀦潴瀧泷瀨濑瀰弥瀲潋瀾澜灃沣灄滠灑洒灒𪷽灕漓灘滩灙𣺼灝灏灡㳕灣湾灤滦灧滟灩滟災灾為为烏乌烴烃無无煉炼煒炜煙烟煢茕煥焕煩烦煬炀煱㶽熅煴熒荧熗炝熰𬉼熱热熲颎熾炽燀𬊤燁烨燈灯燉炖燒烧燖𬊈燙烫燜焖營营燦灿燬毁燭烛燴烩燶㶶燻熏燼烬燾焘爍烁爐炉爛烂爭争爲为爺爷爾尔牀床牆墙牘牍牴抵牽牵犖荦犛牦犢犊犧牺狀状狹狭狽狈猙狰猶犹猻狲獁犸獃呆獄狱獅狮獎奖獨独獪狯獫猃獮狝獰狞獱㺍獲获獵猎獷犷獸兽獺獭獻献獼猕玀猡現现琱雕琺珐琿珲瑋玮瑒玚瑣琐瑤瑶瑩莹瑪玛瑲玱璉琏璊𫞩璕𬍤璗𬍡璡琎璣玑璦瑷璫珰璯㻅環环璵玙璸瑸璽玺璿璇瓅𬍛瓊琼瓏珑瓔璎瓚瓒瓛𤩽甌瓯甕瓮產产産产畝亩畢毕畫画異异畵画當当疇畴疊叠痙痉痠酸痾疴瘂痖瘋疯瘍疡瘓痪瘞瘗瘡疮瘧疟瘮瘆瘲疭瘺瘘瘻瘘療疗癆痨癇痫癉瘅癒愈癘疠癟瘪癡痴癢痒癤疖癥症癧疬癩癞癬癣癭瘿癮瘾癰痈癱瘫癲癫發发皁皂皚皑皰疱皸皲皺皱盃杯盜盗盞盏盡尽監监盤盘盧卢盪荡眞真眥眦眾众睍𪾢睏困睜睁睞睐瞘眍瞜䁖瞞瞒瞶瞆瞼睑矇蒙矓眬矚瞩矯矫硃朱硜硁硤硖硨砗硯砚碕埼碩硕碭砀碸砜確确碼码碽䂵磑硙磚砖磠硵磣碜磧碛磯矶磽硗磾䃅礄硚礎础礐𬒈礙碍礦矿礪砺礫砾礬矾礱砻祕秘祿禄禍祸禎祯禕祎禡祃禦御禪禅禮礼禰祢禱祷禿秃秈籼稅税稈秆稏䅉稜棱稟禀種种稱称穀谷穇䅟穌稣積积穎颖穠秾穡穑穢秽穩稳穫获穭穞窩窝窪洼窮穷窯窑窵窎窶窭窺窥竄窜竅窍竇窦竈灶竊窃竪竖競竞筆笔筍笋筧笕筴䇲箇个箋笺箏筝箚札節节範范築筑篋箧篔筼篠筿篢𬕂篤笃篩筛篳筚篸𥮾簀箦簍篓簑蓑簞箪簡简簣篑簫箫簹筜簽签簾帘籃篮籅𥫣籌筹籔䉤籙箓籛篯籜箨籟籁籠笼籤签籩笾籪簖籬篱籮箩籲吁粵粤糉粽糝糁糞粪糧粮糰团糲粝糴籴糶粜糹纟糾纠紀纪紂纣紃𬘓約约紅红紆纡紇纥紈纨紉纫紋纹納纳紐纽紓纾純纯紕纰紖纼紗纱紘纮紙纸級级紛纷紜纭紝纴紞𬘘紡纺紬䌷紮扎細细紱绂紲绁紳绅紵纻紹绍紺绀紼绋紿绐絀绌終终絃弦組组絅䌹絆绊絎绗結结絕绝絛绦絝绔絞绞絡络絢绚給给絨绒絪𬘡絰绖統统絲丝絳绛絶绝絹绢絺𫄨綁绑綃绡綄𬘫綆绠綈绨綉绣綌绤綎𬘩綏绥綐䌼綑捆經经綖𫄧綜综綝𬘭綞缍綠绿綡𫟅綢绸綣绻綧𬘯綪𬘬綫线綬绶維维綯绹綰绾綱纲網网綳绷綴缀綵彩綸纶綹绺綺绮綻绽綽绰綾绫綿绵緄绲緇缁緊紧緋绯緑绿緒绪緓绬緔绱緗缃緘缄緙缂線线緝缉緞缎締缔緡缗緣缘緦缌編编緩缓緬缅緯纬緱缑緲缈練练緶缏緹缇緻致緼缊縈萦縉缙縊缢縋缒縐绉縑缣縕缊縗缞縛缚縝缜縞缟縟缛縣县縧绦縫缝縭缡縮缩縯𬙂縱纵縲缧縳䌸縴纤縵缦縶絷縷缕縹缥總总績绩繃绷繅缫繆缪繒缯織织繕缮繚缭繞绕繡绣繢缋繩绳繪绘繫系繭茧繮缰繯缳繰缲繳缴繶𫄷繸䍁繹绎繻𦈡繼继繽缤繾缱繿䍀纁𫄸纆𬙊纇颣纈缬纊纩續续纍累纏缠纓缨纔才纕𬙋纖纤纘缵纜缆缽钵罃䓨罈坛罌罂罎坛罰罚罵骂罷罢羅罗羆罴羈羁羋芈羣群羥羟羨羡義义羶膻習习翫玩翬翚翹翘翽翙耬耧耮耢聖圣聞闻聯联聰聪聲声聳耸聵聩聶聂職职聹聍聽听聾聋肅肃脅胁脈脉脛胫脣唇脩修脫脱脹胀腎肾腖胨腡脶腦脑腫肿腳脚腸肠膃腽膕腘膚肤膞䏝膠胶膢𦝼膩腻膽胆膾脍膿脓臉脸臍脐臏膑臘腊臚胪臟脏臠脔臢臜臥卧臨临臺台與与興兴舉举舊旧舖铺舘馆艙舱艤舣艦舰艫舻艱艰艷艳芻刍苧苎茲兹荊荆莊庄莖茎莢荚莧苋華华菴庵菸烟萇苌萊莱萬万萴荝萵莴葉叶葒荭葤荮葦苇葯药葷荤蒍𫇭蒐搜蒓莼蒔莳蒕蒀蒞莅蒼苍蓀荪蓆席蓋盖蓮莲蓯苁蓴莼蓽荜蔄𬜬蔔卜蔘参蔞蒌蔣蒋蔥葱蔦茑蔭荫蔯𫈟蔿𫇭蕁荨蕆蒇蕎荞蕒荬蕓芸蕕莸蕘荛蕢蒉蕩荡蕪芜蕭萧蕷蓣薀蕰薈荟薊蓟薌芗薑姜薔蔷薘荙薟莶薦荐薩萨薴苧薵䓓薹苔薺荠藍蓝藎荩藝艺藥药藪薮藭䓖藴蕴藶苈藹蔼藺蔺蘀萚蘄蕲蘆芦蘇苏蘊蕴蘋苹蘚藓蘞蔹蘟𦻕蘢茏蘭兰蘺蓠蘿萝虆蔂虉𬟁處处虛虚虜虏號号虧亏虯虬蛺蛱蛻蜕蜆蚬蝀𬟽蝕蚀蝟猬蝦虾蝨虱蝸蜗螄蛳螞蚂螢萤螮䗖螻蝼螿螀蟄蛰蟈蝈蟎螨蟣虮蟬蝉蟯蛲蟲虫蟳𫊻蟶蛏蟻蚁蠁蚃蠅蝇蠆虿蠍蝎蠐蛴蠑蝾蠔蚝蠟蜡蠣蛎蠨蟏蠱蛊蠶蚕蠻蛮衆众衊蔑術术衕同衚胡衛卫衝冲袞衮袷夹裊袅裏里補补裝装裡里製制複复褌裈褘袆褲裤褳裢褸褛褻亵襀𫌀襇裥襉裥襏袯襖袄襝裣襠裆襤褴襪袜襬摆襯衬襲袭襴襕覈核見见覎觃規规覓觅視视覘觇覡觋覥觍覦觎親亲覬觊覯觏覲觐覷觑覺觉覽览覿觌觀观觴觞觶觯觸触訁讠訂订訃讣計计訊讯訌讧討讨訏𬣙訐讦訒讱訓训訕讪訖讫託托記记訛讹訝讶訟讼訢䜣訣诀訥讷訩讻訪访設设許许訴诉訶诃診诊註注証证詀𧮪詁诂詆诋詎讵詐诈詒诒詔诏評评詖诐詗诇詘诎詛诅詝𬣞詞词詠咏詡诩詢询詣诣試试詩诗詪𬣳詫诧詬诟詭诡詮诠詰诘話话該该詳详詵诜詷𫍣詼诙詿诖誄诔誅诛誆诓誇夸誌志認认誑诳誒诶誕诞誘诱誚诮語语誠诚誡诫誣诬誤误誥诰誦诵誨诲說说説说誰谁課课誶谇誹诽誼谊誾訚調调諂谄諄谆談谈諉诿請请諍诤諏诹諑诼諒谅諓𬣡論论諗谂諛谀諜谍諝谞諞谝諟𬤊諡谥諢诨諤谔諦谛諧谐諫谏諭谕諮咨諱讳諲𬤇諳谙諴𫍯諶谌諷讽諸诸諺谚諼谖諾诺謀谋謁谒謂谓謄誊謅诌謊谎謎谜謏𫍲謐谧謔谑謖谡謗谤謙谦謚谥講讲謝谢謠谣謡谣謨谟謫谪謬谬謭谫謳讴謹谨謾谩譁哗證证譎谲譏讥譓𬤝譖谮識识譙谯譚谭譜谱譞𫍽譟噪譫谵譭毁譯译議议譴谴護护譸诪譽誉譾谫讀读讅谉變变讋詟讌䜩讎雠讒谗讓让讕谰讖谶讚赞讜谠讞谳谿溪豈岂豎竖豐丰豔艳豬猪豶豮貍狸貓猫貙䝙貝贝貞贞貟贠負负財财貢贡貧贫貨货販贩貪贪貫贯責责貯贮貰贳貲赀貳贰貴贵貶贬買买貸贷貺贶費费貼贴貽贻貿贸賀贺賁贲賂赂賃赁賄贿賅赅資资賈贾賊贼賑赈賒赊賓宾賕赇賙赒賚赉賜赐賞赏賠赔賡赓賢贤賣卖賤贱賦赋賧赕質质賫赍賬账賭赌賰䞐賴赖賵赗賺赚賻赙購购賽赛賾赜贄贽贅赘贇赟贈赠贊赞贋赝贍赡贏赢贐赆贓赃贔赑贖赎贗赝贛赣贜赃赬赪趕赶趙赵趨趋趲趱跡迹踐践踰逾踴踊蹌跄蹕跸蹟迹蹠跖蹣蹒蹤踪蹺跷躂跶躉趸躊踌躋跻躍跃躎䟢躑踯躒跞躓踬躕蹰躚跹躡蹑躥蹿躦躜躪躏軀躯車车軋轧軌轨軍军軏𫐄軑轪軒轩軔轫軛轭軝𬨂軟软軤轷軫轸軲轱軸轴軹轵軺轺軻轲軼轶軾轼較较輄𨐈輅辂輇辁輈辀載载輊轾輋𪨶輒辄輓挽輔辅輕轻輗𫐐輛辆輜辎輝辉輞辋輟辍輥辊輦辇輩辈輪轮輬辌輮𫐓輯辑輳辏輶𬨎輸输輻辐輼辒輾辗輿舆轀辒轂毂轄辖轅辕轆辘轉转轍辙轎轿轔辚轟轰轡辔轢轹轤轳辦办辭辞辮辫辯辩農农迴回逕径這这連连週周進进遊游運运過过達达違违遙遥遜逊遞递遠远遡溯適适遲迟遶绕遷迁選选遺遗遼辽邁迈還还邇迩邊边邏逻邐逦郟郏郵邮鄆郓鄉乡鄒邹鄔邬鄖郧鄧邓鄩𬩽鄭郑鄰邻鄲郸鄳𫑡鄴邺鄶郐鄺邝酇酂酈郦醃腌醖酝醜丑醞酝醟蒏醣糖醫医醬酱醱酦醲𬪩釀酿釁衅釃酾釅酽釋释釐厘釒钅釓钆釔钇釕钌釗钊釘钉釙钋針针釣钓釤钐釦扣釧钏釩钒釴𬬩釵钗釷钍釹钕釺钎釾䥺釿𬬱鈀钯鈁钫鈃钘鈄钭鈅钥鈇𫓧鈈钚鈉钠鈍钝鈎钩鈐钤鈑钣鈒钑鈔钞鈕钮鈞钧鈡钟鈣钙鈥钬鈦钛鈧钪鈮铌鈰铈鈳钶鈴铃鈷钴鈸钹鈹铍鈺钰鈽钸鈾铀鈿钿鉀钾鉅巨鉆钻鉈铊鉉铉鉊𬬿鉋铇鉍铋鉑铂鉕钷鉗钳鉚铆鉛铅鉝𫟷鉞钺鉢钵鉤钩鉥𬬸鉦钲鉧𬭁鉬钼鉭钽鉮𬬹鉳锫鉶铏鉷𫟹鉸铰鉺铒鉻铬鉿铪銀银銃铳銅铜銈𫓯銍铚銑铣銓铨銖铢銘铭銚铫銛铦銜衔銠铑銣铷銥铱銦铟銨铵銩铥銪铕銫铯銬铐銱铞銳锐銶𨱇銷销銹锈銻锑銼锉鋁铝鋃锒鋅锌鋇钡鋌铤鋏铗鋐𬭎鋒锋鋗𫓶鋙铻鋝锊鋟锓鋣铘鋤锄鋥锃鋦锔鋨锇鋩铓鋪铺鋭锐鋮铖鋯锆鋰锂鋱铽鋶锍鋸锯鋹𬬮鋼钢錀𬬭錁锞錄录錆锖錇锫錈锩錏铔錐锥錒锕錕锟錘锤錙锱錚铮錛锛錞𬭚錟锬錠锭錡锜錢钱錤𫓹錦锦錨锚錩锠錫锡錮锢錯错録录錳锰錶表錸铼錼镎鍀锝鍁锨鍃锪鍅钫鍆钔鍇锴鍈锳鍊炼鍋锅鍍镀鍔锷鍘铡鍚钖鍛锻鍠锽鍤锸鍥锲鍩锘鍬锹鍭𬭤鍰锾鍵键鍶锶鍺锗鍼针鍾钟鎂镁鎄锿鎇镅鎊镑鎌镰鎓𬭩鎔镕鎖锁鎘镉鎚锤鎛镈鎝𨱏鎡镃鎢钨鎣蓥鎦镏鎧铠鎩铩鎪锼鎬镐鎭镇鎮镇鎰镒鎲镋鎳镍鎵镓鎶鿔鎸镌鎿镎鏃镞鏇旋鏈链鏌镆鏍镙鏏𬭬鏐镠鏑镝鏗铿鏘锵鏜镗鏝镘鏞镛鏟铲鏡镜鏢镖鏤镂鏨錾鏰镚鏵铧鏷镤鏹镪鏺䥽鏻𬭸鏽锈鐃铙鐄𨱑鐇𫔍鐋铴鐍𫔎鐏𨱔鐐镣鐒铹鐓镦鐔镡鐘钟鐙镫鐝镢鐠镨鐥䦅鐦锎鐧锏鐨镄鐩𬭼鐫镌鐮镰鐯䦃鐲镯鐳镭鐵铁鐶镮鐸铎鐺铛鐽𫟼鐿镱鑄铸鑊镬鑌镔鑑鉴鑒鉴鑔镲鑕锧鑞镴鑠铄鑣镳鑥镥鑪𬬻鑭镧鑰钥鑱镵鑲镶鑷镊鑹镩鑼锣鑽钻鑾銮鑿凿钁镢钂镋長长門门閂闩閃闪閆闫閈闬閉闭開开閌闶閎闳閏闰閑闲閒闲間间閔闵閘闸閡阂閣阁閤合閥阀閨闺閩闽閫阃閬阆閭闾閱阅閲阅閶阊閹阉閻阎閼阏閽阍閾阈閿阌闃阒闆板闇暗闈闱闉𬮱闊阔闋阕闌阑闍阇闐阗闑𫔶闒阘闓闿闔阖闕阙闖闯關关闞阚闠阓闡阐闢辟闤阛闥闼陘陉陝陕陞升陣阵陰阴陳陈陸陆陽阳隉陧隊队階阶隑𬮿隕陨際际隤𬯎隨随險险隮𬯀隯陦隱隐隴陇隸隶隻只雋隽雖虽雙双雛雏雜杂雞鸡離离難难雲云電电霑沾霢霡霧雾霽霁靂雳靄霭靆叇靈灵靉叆靚靓靜静靝靔靦腼靨靥鞏巩鞝绱鞦秋鞽鞒韁缰韃鞑韆千韉鞯韋韦韌韧韍韨韓韩韙韪韜韬韝鞲韞韫韻韵響响頁页頂顶頃顷項项順顺頇顸須须頊顼頌颂頍𫠆頎颀頏颃預预頑顽頒颁頓顿頔𬱖頗颇領领頜颌頠𬱟頡颉頤颐頦颏頫𫖯頭头頮颒頰颊頲颋頴颕頵𫖳頷颔頸颈頹颓頻频頽颓顆颗題题額额顎颚顏颜顒颙顓颛顔颜顗𫖮願愿顙颡顛颠類类顢颟顥颢顧顾顫颤顬颥顯显顰颦顱颅顳颞顴颧風风颭飐颮飑颯飒颱台颳刮颶飓颸飔颺飏颻飖颼飕飀飗飄飘飆飙飈飚飛飞飠饣飢饥飣饤飥饦飩饨飪饪飫饫飭饬飯饭飱飧飲饮飴饴飼饲飽饱飾饰飿饳餃饺餄饸餅饼餈糍餉饷養养餌饵餎饹餏饻餑饽餒馁餓饿餕馂餖饾餗𫗧餘余餚肴餛馄餜馃餞饯餡馅館馆餬糊餱糇餳饧餵喂餶馉餷馇餸𩠌餺馎餼饩餾馏餿馊饁馌饃馍饅馒饈馐饉馑饊馓饋馈饌馔饑饥饒饶饗飨饘𫗴饜餍饞馋饢馕馬马馭驭馮冯馱驮馳驰馴驯馹驲馼𫘜駁驳駃𫘝駉𬳶駐驻駑驽駒驹駓𬳵駔驵駕驾駘骀駙驸駛驶駝驼駟驷駡骂駢骈駪𬳽駭骇駰骃駱骆駸骎駼𬳿駿骏騁骋騂骍騄𫘧騅骓騊𫘦騌骔騍骒騎骑騏骐騑𬴂騖骛騙骗騞𬴃騠𫘨騤骙騧䯄騫骞騭骘騮骝騰腾騱𫘬騵𫘪騶驺騷骚騸骟騾骡驀蓦驁骜驂骖驃骠驄骢驅驱驊骅驌骕驍骁驎𬴊驏骣驕骄驗验驚惊驛驿驟骤驢驴驤骧驥骥驦骦驪骊驫骉骯肮髏髅髒脏體体髕髌髖髋髮发鬆松鬍胡鬚须鬢鬓鬥斗鬧闹鬨哄鬩阋鬮阄鬱郁鬹鬶魎魉魘魇魚鱼魛鱽魟𫚉魢鱾魨鲀魯鲁魴鲂魷鱿魺鲄鮀𬶍鮁鲅鮃鲆鮆𫚖鮈𬶋鮊鲌鮋鲉鮍鲏鮎鲇鮐鲐鮑鲍鮒鲋鮓鲊鮚鲒鮜鲘鮝鲞鮞鲕鮟𩽾鮠𬶏鮡𬶐鮣䲟鮦鲖鮪鲔鮫鲛鮭鲑鮮鲜鮳鲓鮶鲪鮸𩾃鮺鲝鯀鲧鯁鲠鯇鲩鯉鲤鯊鲨鯒鲬鯔鲻鯕鲯鯖鲭鯗鲞鯛鲷鯝鲴鯡鲱鯢鲵鯤鲲鯧鲳鯨鲸鯪鲮鯫鲰鯰鲶鯴鲺鯷鳀鯻𬶟鯽鲫鯿鳊鰁鳈鰂鲗鰃鳂鰆䲠鰈鲽鰉鳇鰊𬶠鰌䲡鰍鳅鰏鲾鰐鳄鰒鳆鰓鳃鰛鳁鰜鳒鰟鳑鰠鳋鰣鲥鰤𫚕鰥鳏鰧䲢鰨鳎鰩鳐鰭鳍鰮鳁鰱鲢鰲鳌鰳鳓鰵鳘鰶𬶭鰷鲦鰹鲣鰺鲹鰻鳗鰼鳛鰾鳔鱀𬶨鱂鳉鱅鳙鱇𩾌鱈鳕鱉鳖鱒鳟鱔鳝鱖鳜鱗鳞鱘鲟鱚𬶮鱝鲼鱟鲎鱠鲙鱣鳣鱤鳡鱧鳢鱨鲿鱭鲚鱯鳠鱲𫚭鱷鳄鱸鲈鱺鲡鳥鸟鳧凫鳩鸠鳬凫鳲鸤鳳凤鳴鸣鳶鸢鳾䴓鴆鸩鴇鸨鴉鸦鴒鸰鴕鸵鴛鸳鴝鸲鴞鸮鴟鸱鴣鸪鴦鸯鴨鸭鴯鸸鴰鸹鴴鸻鴷䴕鴻鸿鴿鸽鵁䴔鵂鸺鵃鸼鵏𬷕鵐鹀鵑鹃鵒鹆鵓鹁鵜鹈鵝鹅鵟𫛭鵠鹄鵡鹉鵪鹌鵬鹏鵮鹐鵯鹎鵰雕鵲鹊鵷鹓鵾鹍鶄䴖鶇鸫鶉鹑鶊鹒鶓鹋鶖鹙鶘鹕鶚鹗鶠𬸘鶡鹖鶥鹛鶩鹜鶪䴗鶬鸧鶯莺鶱𬸣鶲鹟鶴鹤鶹鹠鶺鹡鶻鹘鶼鹣鶿鹚鷀鹚鷁鹢鷂鹞鷄鸡鷉䴘鷊鹝鷓鹧鷖鹥鷗鸥鷙鸷鷚鹨鷟𬸦鷥鸶鷦鹪鷫鹔鷭𬸪鷯鹩鷲鹫鷳鹇鷴鹇鷸鹬鷹鹰鷺鹭鷽鸴鸂㶉鸇鹯鸊䴙鸌鹱鸏鹲鸑𬸚鸕鸬鸘鹴鸚鹦鸛鹳鸝鹂鸞鸾鹵卤鹹咸鹺鹾鹼碱鹽盐麗丽麥麦麩麸麪面麫面麬𤿲麯曲麳𪎌麴曲麵面麼么麽么黃黄黌黉點点黨党黲黪黴霉黶黡黷黩黽黾黿鼋鼂鼌鼉鼍鼕冬鼴鼹齊齐齋斋齎赍齏齑齒齿齔龀齕龁齗龂齘𬹼齙龅齜龇齟龃齠龆齡龄齣出齦龈齧啮齪龊齬龉齮𬺈齯𫠜齲龋齶腭齷龌齼𬺓龍龙龎厐龐庞龑䶮龔龚龕龛龜龟鿁䜤鿓鿒𠁞𠀾𠗣㓆𡃕𠴛𡅏𠲥𡑍𫭼𡑭𡋗𡓾𡋀𡔖𡍣𡞵㛟𡠹㛿𡢃㛠𡮉𡭜𡮣𡭬𡳳𡳃𡻕岁𡾱㟜𢣚𢘝𢶫𢫞𢹿𢬦𣈶暅𣙎㭣𣞻𣘓𣠩𣞎𣠲𣑶𣯶毶𣾷㳢𤁣𣺽𤅶𣷷𤓩𤊰𤪺㻘𤫩㻏𤳸𤳄𥊝𥅿𥌃𥅘𥕥𥐰𥖅𥐯𥗽𬒗𥢢䅪𥸠𥮋𥼽𥹥𦘧𡳒𦣎𦟗𦪙䑽𧜗䘞𧜵䙊𧝞䘛𧟀𧝧𧩙䜥𧵳䞌𧶧䞎𨊰䢀𨊸䢁𨋢䢂𨤻𨤰𨦫䦀𨧀𬭊𨧜䦁𨨏𬭛𨭆𬭶𨭎𬭳𨯅䥿𩞯䭪𩠴𩠠𩣑䯃𩶘䲞𰻞𰻝";
-function pairsToMap(pairs) {
-  const chars = [...pairs];
-  const m = new Map();
-  for (let i = 0; i + 1 < chars.length; i += 2) m.set(chars[i], chars[i + 1]);
-  return m;
-}
-const S2T_MAP = pairsToMap(S2T_PAIRS);
-const T2S_MAP = pairsToMap(T2S_PAIRS);
-function convertScript(text, map) {
-  return [...String(text ?? "")].map((ch) => map.get(ch) ?? ch).join("");
-}
-
-/** Đổi chữ Hán sang PHỒN THỂ bằng bảng OpenCC (API từ điển Đài
- *  Loan chỉ nhận đầu vào phồn thể: tra 猫/美国 đều rỗng, tra 貓/美國
- *  mới ra). Bảng không đổi được ký tự nào mới nhờ aiTranslate. */
-async function toTraditional(env, text) {
-  const converted = convertScript(text, S2T_MAP);
-  if (converted !== text) return converted;
-  const t = await aiTranslate(env, text, "zh-Hans", "zh-Hant");
-  return (t || text).trim() || text;
-}
-
-/** Đổi chữ Hán sang GIẢN THỂ bằng bảng OpenCC (damu chỉ hiện giản thể). */
-async function toSimplified(env, text) {
-  const converted = convertScript(text, T2S_MAP);
-  if (converted !== text) return converted;
-  const t = await aiTranslate(env, text, "zh-Hant", "zh-Hans");
-  return (t || text).trim() || text;
-}
-
-/** Tra một từ (nhiều chữ) trong API; kèm các chữ thành phần nếu có. */
-async function lookupWord(text) {
-  const d = await apiGet(`/words/${encodeURIComponent(text)}`);
-  if (!d) return null;
-  const entry = charToEntry(d);
-  if (!entry.hanzi) return null;
-  const components = (Array.isArray(d.characters) ? d.characters : [])
-    .map(charToEntry)
-    .filter((c) => c.hanzi && c.hanzi !== entry.hanzi);
-  return { entry, components };
-}
-
-/** Tra một chữ đơn trong API; kèm tối đa 4 từ ví dụ chứa chữ đó. */
-async function lookupChar(text) {
-  const d = await apiGet(`/characters/${encodeURIComponent(text)}`);
-  if (!d) return null;
-  const entry = charToEntry(d);
-  if (!entry.hanzi) return null;
-  // Các từ ví dụ độc lập nhau: tải SONG SONG (trước đây 4 lượt chờ
-  // nối tiếp — một phần lớn độ chậm khi tra một chữ đơn như 猫).
-  const words = Array.isArray(d.example_words) ? d.example_words : [];
-  const fetched = await Promise.all(
-    words.slice(0, 4).map(async (w) => {
-      const wd = await apiGet(`/words/${encodeURIComponent(w)}`);
-      if (!wd) return null;
-      const e = charToEntry(wd);
-      return e.hanzi ? e : null;
-    }),
-  );
-  const examples = fetched.filter(Boolean);
-  return { entry, examples };
-}
-
-/**
- * Lấy các mục từ cho một chữ/từ Hán BẤT KỲ (giản thể hay phồn thể):
- *  1. Tra nguyên văn trong API.
- *  2. Đổi sang phồn thể rồi tra lại (API chỉ có dữ liệu phồn thể).
- *  3. Từ vẫn thiếu (ví dụ 你好 không có mục từ riêng): ghép từ TỪNG
- *     CHỮ — pinyin là pinyin chuẩn của từng chữ trong API, nghĩa Anh
- *     dịch nguyên từ qua dịch vụ dịch; không bịa dữ liệu từ hư vô.
- * Kết quả còn ở dạng API (có thể phồn thể); dictSearch/dictSuggest đổi
- * hết sang giản thể ở bước làm giàu.
- */
-async function fetchHanEntries(env, hanText) {
-  const text = String(hanText ?? "").trim();
-  if (!text) return [];
-  if (text.length === 1) {
-    const direct = await lookupChar(text);
-    if (direct) return [direct.entry, ...direct.examples];
-    const trad = await toTraditional(env, text);
-    if (trad !== text && trad.length === 1) {
-      const viaTrad = await lookupChar(trad);
-      if (viaTrad) return [viaTrad.entry, ...viaTrad.examples];
-    }
-    return [];
+    const out = await env.AI.run("@cf/meta/m2m100-1.2b", {
+      text,
+      source_lang: sourceLang,
+      target_lang: targetLang,
+    });
+    const t = String(out?.translated_text ?? "").trim();
+    return t || null;
+  } catch {
+    return null;
   }
-  const direct = await lookupWord(text);
-  if (direct) return [direct.entry, ...direct.components];
-  const trad = await toTraditional(env, text);
-  const base = trad && trad !== text ? trad : text;
-  if (base !== text) {
-    const viaTrad = await lookupWord(base);
-    if (viaTrad) return [viaTrad.entry, ...viaTrad.components];
-  }
-  // Ghép từ từng chữ của dạng phồn thể (API có dữ liệu từng chữ) —
-  // tải SONG SONG mọi chữ thay vì lần lượt.
-  const chars = [...base];
-  const fetchedChars = await Promise.all(
-    chars.map((ch) => apiGet(`/characters/${encodeURIComponent(ch)}`)),
-  );
-  const charEntries = [];
-  for (const cd of fetchedChars) {
-    if (!cd) return [];
-    const e = charToEntry(cd);
-    if (!e.hanzi) return [];
-    charEntries.push(e);
-  }
-  const gloss = (await aiTranslate(env, text, "zh-Hans", "en")) || "";
-  const head = {
-    hanzi: base,
-    pinyin: charEntries.map((c) => c.pinyin).join(""),
-    english: gloss || charEntries.map((c) => c.english).join("; "),
-    pos: "",
-  };
-  return [head, ...charEntries];
-}
-
-/** Thăm dò một từ Hán (giản thể): có MỤC TỪ THẬT trong API không?
- *  Thử nguyên văn và dạng phồn thể SONG SONG; trúng thì trả luôn kết
- *  quả tra được (mục từ + chữ thành phần) để caller khỏi tra lại —
- *  trước đây bước thăm dò và bước tra thật chạy nối tiếp, tốn gấp đôi
- *  số lượt gọi API. Không trúng trả null. */
-async function probeWordEntry(env, simpText) {
-  const attempts = [lookupWord(simpText)];
-  const trad = await toTraditional(env, simpText);
-  if (trad && trad !== simpText) attempts.push(lookupWord(trad));
-  const results = await Promise.all(attempts);
-  return results.find((r) => r) ?? null;
 }
 
 // Phát âm: Baidu Fanyi TTS -> Google Translate TTS (giống bản gốc, bỏ
@@ -727,10 +427,8 @@ const ACTIONS = {
     const claims = await qAll(db, "SELECT kind FROM daily_claims WHERE user_id = ? AND day = ?", userId, day);
     const sessions = await qAll(db, "SELECT id FROM study_sessions WHERE user_id = ? AND day = ?", userId, day);
     const inv = await qAll(db, "SELECT item_key, qty FROM inventory WHERE user_id = ?", userId);
-    const logoRow = await q1(db, "SELECT * FROM user_logos WHERE user_id = ?", userId);
-    const ownedHouseRows = await loadOwnedHouseRows(db, userId);
-    const hasHouse = ownedHouseRows.some((g) => ITEMS[g.item_key]?.house);
-    const { bonus: houseBonus, houseName } = houseBonusOf(ownedHouseRows);
+    const gardenRows = await qAll(db, "SELECT * FROM garden WHERE user_id = ?", userId);
+    const hasHouse = gardenRows.some((g) => ITEMS[g.item_key]?.house);
     const sessionsToday = sessions.length;
     const nextAt = [5, 10, 20].find((m) => sessionsToday < m) ?? null;
     return {
@@ -742,12 +440,12 @@ const ACTIONS = {
       sessionsToday,
       nextSessionReward: sessionReward(sessionsToday + 1).reward,
       nextMilestoneAt: nextAt,
-      houseBonus,
-      houseName,
-      logo: logoRow
-        ? { species: logoRow.species, stage: logoRow.stage, bg: logoRow.bg, name: logoRow.name }
-        : null,
       inventory: inv.filter((i) => i.qty > 0).map((i) => ({ itemKey: i.item_key, qty: i.qty })),
+      petLayout:
+        pet && pet.layout_x !== null && pet.layout_y !== null && pet.layout_w !== null
+          ? { x: pet.layout_x, y: pet.layout_y, w: pet.layout_w, z: pet.layout_z ?? 10 }
+          : null,
+      garden: gardenRows.map((g) => ({ itemKey: g.item_key, slot: g.slot, x: g.x, y: g.y, w: g.w, z: g.z })),
     };
   },
 
@@ -763,14 +461,12 @@ const ACTIONS = {
     );
     if (existing) {
       const wallet = await q1(db, "SELECT fish FROM wallets WHERE user_id = ?", userId);
-      return { fishEarned: 0, houseBonus: 0, fish: wallet?.fish ?? 0, already: true };
+      return { fishEarned: 0, fish: wallet?.fish ?? 0, already: true };
     }
     await run(db, "INSERT INTO daily_claims (user_id, day, kind) VALUES (?, ?, ?)", userId, day, args.kind);
-    const ownedHouseRows = await loadOwnedHouseRows(db, userId);
-    const { bonus: houseBonus } = houseBonusOf(ownedHouseRows);
-    const earned = (args.kind === "login" ? LOGIN_FISH : SHARE_FISH) + houseBonus;
+    const earned = args.kind === "login" ? LOGIN_FISH : SHARE_FISH;
     const fish = await addFish(db, userId, earned);
-    return { fishEarned: earned, houseBonus, fish, already: false };
+    return { fishEarned: earned, fish, already: false };
   },
 
   async completeStudySession(env, args) {
@@ -781,9 +477,7 @@ const ACTIONS = {
     const before = await qAll(db, "SELECT id FROM study_sessions WHERE user_id = ? AND day = ?", userId, day);
     const sessionNumber = before.length + 1;
     const { reward, milestone } = sessionReward(sessionNumber);
-    const ownedHouseRows = await loadOwnedHouseRows(db, userId);
-    const { bonus: houseBonus } = houseBonusOf(ownedHouseRows);
-    const earned = reward + milestone + houseBonus;
+    const earned = reward + milestone;
     await run(
       db,
       "INSERT INTO study_sessions (user_id, day, kind, fish_earned, created_at) VALUES (?, ?, ?, ?, ?)",
@@ -792,7 +486,7 @@ const ACTIONS = {
     const fish = await addFish(db, userId, earned);
     const pet = await loadPet(db, userId);
     if (pet) await run(db, "UPDATE pets SET xp = ? WHERE user_id = ?", pet.xp + 5, userId);
-    return { fishEarned: earned, milestoneBonus: milestone, houseBonus, fish, sessionsToday: sessionNumber };
+    return { fishEarned: earned, milestoneBonus: milestone, fish, sessionsToday: sessionNumber };
   },
 
   async feedPet(env, args) {
@@ -825,38 +519,85 @@ const ACTIONS = {
     return { ok: true, fish: next };
   },
 
-  async getCatalog() {
-    return {
-      items: Object.entries(ITEMS).map(([key, it]) => ({
-        key, name: it.name, kind: it.kind, price: it.price, cell: it.cell,
-        house: !!it.house, houseBonus: it.houseBonus ?? 0, hunger: it.hunger ?? 0, xp: it.xp ?? 0,
-      })),
-    };
-  },
-
-  async saveLogo(env, args) {
+  async placeInGarden(env, args) {
     const db = env.DB;
     const userId = await requireUser(db, args.token);
-    const species = str(args.species, 1, 40, "Loài thú");
-    if (!SPECIES.includes(species)) throw new Error("Chưa có loài thú này.");
-    const stage = Math.trunc(num(args.stage, 1, 3, "Giai đoạn"));
-    const bg = str(args.bg, 7, 7, "Màu nền");
-    if (!/^#[0-9a-fA-F]{6}$/.test(bg)) throw new Error("Màu nền chưa hợp lệ.");
-    const name = str(args.name ?? "", 0, 16, "Tên trên logo").trim();
+    const item = ITEMS[String(args.itemKey ?? "")];
+    if (!item || item.kind !== "decor") throw new Error("Vật phẩm này không đặt vào vườn được.");
+    const slot = num(args.slot, 0, 11, "Ô vườn");
+    const pet = await loadPet(db, userId);
+    if (!pet) throw new Error("Bạn chưa chọn thú.");
+    if (stageOf(pet.xp) < 3) throw new Error("Thú trưởng thành (giai đoạn 3) mới xây được không gian.");
+    const occupied = await q1(db, "SELECT id FROM garden WHERE user_id = ? AND slot = ?", userId, slot);
+    if (occupied) throw new Error("Ô này đã có đồ rồi.");
+    const inv = await q1(db, "SELECT qty FROM inventory WHERE user_id = ? AND item_key = ?", userId, args.itemKey);
+    if (!inv || inv.qty <= 0) throw new Error("Bạn chưa có vật phẩm này.");
+    const gardenBefore = await qAll(db, "SELECT item_key FROM garden WHERE user_id = ?", userId);
+    const firstHouse = !!item.house && !gardenBefore.some((g) => ITEMS[g.item_key]?.house);
+    await changeInventory(db, userId, String(args.itemKey), -1);
     await run(
       db,
-      `INSERT INTO user_logos (user_id, species, stage, bg, name, updated_at) VALUES (?, ?, ?, ?, ?, ?)
-       ON CONFLICT(user_id) DO UPDATE SET species = excluded.species, stage = excluded.stage, bg = excluded.bg, name = excluded.name, updated_at = excluded.updated_at`,
-      userId, species, stage, bg, name, Date.now(),
+      "INSERT INTO garden (user_id, item_key, slot, x, y, w, z) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      userId, String(args.itemKey), slot,
+      args.x === undefined ? null : num(args.x, 0, 100, "Vị trí"),
+      args.y === undefined ? null : num(args.y, -10, 90, "Vị trí"),
+      args.w === undefined ? null : num(args.w, 5, 60, "Kích thước"),
+      args.z === undefined ? null : Math.trunc(num(args.z, -50, 200, "Lớp")),
+    );
+    return { ok: true, firstHouse };
+  },
+
+  async saveGardenLayout(env, args) {
+    const db = env.DB;
+    const userId = await requireUser(db, args.token);
+    if (!Array.isArray(args.items) || args.items.length > 12) throw new Error("Bố cục chưa hợp lệ.");
+    const rows = await qAll(db, "SELECT id, slot FROM garden WHERE user_id = ?", userId);
+    const bySlot = new Map(rows.map((r) => [r.slot, r]));
+    const stmts = [];
+    for (const it of args.items) {
+      const row = bySlot.get(it.slot);
+      if (!row) continue;
+      stmts.push(
+        db.prepare("UPDATE garden SET x = ?, y = ?, w = ?, z = ? WHERE id = ?").bind(
+          num(it.x, 0, 100, "Vị trí"), num(it.y, -10, 90, "Vị trí"),
+          num(it.w, 5, 60, "Kích thước"), Math.trunc(num(it.z, -50, 200, "Lớp")), row.id,
+        ),
+      );
+    }
+    if (stmts.length) await db.batch(stmts);
+    return { ok: true };
+  },
+
+  async savePetLayout(env, args) {
+    const db = env.DB;
+    const userId = await requireUser(db, args.token);
+    await run(
+      db,
+      "UPDATE pets SET layout_x = ?, layout_y = ?, layout_w = ?, layout_z = ? WHERE user_id = ?",
+      num(args.x, 0, 100, "Vị trí"), num(args.y, -10, 90, "Vị trí"),
+      num(args.w, 5, 60, "Kích thước"), Math.trunc(num(args.z, -50, 200, "Lớp")), userId,
     );
     return { ok: true };
   },
 
-  async clearLogo(env, args) {
+  async removeFromGarden(env, args) {
     const db = env.DB;
     const userId = await requireUser(db, args.token);
-    await run(db, "DELETE FROM user_logos WHERE user_id = ?", userId);
+    const slot = num(args.slot, 0, 11, "Ô vườn");
+    const row = await q1(db, "SELECT * FROM garden WHERE user_id = ? AND slot = ?", userId, slot);
+    if (!row) throw new Error("Ô này đang trống.");
+    await run(db, "DELETE FROM garden WHERE id = ?", row.id);
+    await changeInventory(db, userId, row.item_key, 1);
     return { ok: true };
+  },
+
+  async getCatalog() {
+    return {
+      items: Object.entries(ITEMS).map(([key, it]) => ({
+        key, name: it.name, kind: it.kind, price: it.price, cell: it.cell,
+        house: !!it.house, hunger: it.hunger ?? 0, xp: it.xp ?? 0,
+      })),
+    };
   },
 
   async getRadicals() {
@@ -901,34 +642,14 @@ const ACTIONS = {
     const db = env.DB;
     await requireUser(db, args.token);
     const q = str(args.query, 1, 40, "Từ tra").trim();
-    // Khóa cache "v2" tách khỏi mọi cache gợi ý cũ (vốn chứa phồn thể,
-    // và gợi ý tiếng Việt từng khớp sai theo pinyin) để gợi ý chỉ còn
-    // hiện GIẢN THỂ và đi theo đúng nghĩa người dùng gõ.
-    const cacheKey = `sug:v2:${q.toLowerCase()}`;
+    const cacheKey = `sug:${q.toLowerCase()}`;
     const cached = await q1(db, "SELECT payload FROM dict_cache WHERE key = ?", cacheKey);
     if (cached) {
       try { return { suggestions: JSON.parse(cached.payload) }; } catch { /* lấy lại bên dưới */ }
     }
     let out = [];
-    if (HAS_VIET.test(q)) {
-      // Gõ tiếng Việt (có dấu): gợi ý theo NGHĨA tiếng Việt — dịch mảnh
-      // đang gõ sang chữ Hán giản thể rồi lấy các mục từ của chữ đó làm
-      // gợi ý (nướ → nước → 水…).
-      const chinese = await aiTranslate(env, q, "vi", "zh-Hans");
-      if (chinese && HAS_HAN.test(chinese)) {
-        const entries = await fetchHanEntries(env, chinese.trim());
-        out = entries.slice(0, 4).map((e) => ({ hanzi: e.hanzi, pinyin: e.pinyin }));
-      }
-    } else if (HAS_HAN.test(q)) {
-      const isWord = q.length > 1;
-      const path = (t) => (isWord ? `/words/${encodeURIComponent(t)}` : `/characters/${encodeURIComponent(t)}`);
-      let data = await apiGet(path(q));
-      if (!data) {
-        // API chỉ nhận phồn thể: gõ giản thể (猫, 美国…) thì đổi sang
-        // phồn thể rồi tra lại; kết quả đổi về giản thể ở cuối.
-        const trad = await toTraditional(env, q);
-        if (trad && trad !== q) data = await apiGet(path(trad));
-      }
+    if (HAS_HAN.test(q)) {
+      const data = await apiGet(q.length > 1 ? `/words/${encodeURIComponent(q)}` : `/characters/${encodeURIComponent(q)}`);
       if (data) {
         const e = charToEntry(data);
         if (e.hanzi) out = [{ hanzi: e.hanzi, pinyin: e.pinyin }];
@@ -944,12 +665,6 @@ const ACTIONS = {
           .slice(0, 8);
       }
     }
-    // API Đài Loan trả chữ phồn thể — đổi tất cả gợi ý sang GIẢN THỂ
-    // trước khi cache/hiển thị.
-    if (out.length > 0) {
-      const simps = out.map((s) => convertScript(s.hanzi, T2S_MAP));
-      out = out.map((s, i) => ({ hanzi: simps[i] || s.hanzi, pinyin: s.pinyin }));
-    }
     await run(db, "INSERT OR IGNORE INTO dict_cache (key, payload, created_at) VALUES (?, ?, ?)", cacheKey, JSON.stringify(out), Date.now());
     return { suggestions: out };
   },
@@ -958,89 +673,41 @@ const ACTIONS = {
     const db = env.DB;
     await requireUser(db, args.token);
     const q = str(args.query, 1, 60, "Từ tra").trim();
-    // Khóa cache "simp" tách khỏi cache cũ (hanzi còn là phồn thể) để
-    // kết quả tra chỉ còn hiện chữ GIẢN THỂ.
-    const cacheKey = `dict:simp:${q.toLowerCase()}`;
+    const cacheKey = `dict:${q.toLowerCase()}`;
     const cached = await q1(db, "SELECT payload FROM dict_cache WHERE key = ?", cacheKey);
     if (cached) {
       try { return { entries: JSON.parse(cached.payload), failed: false }; } catch { /* lấy lại bên dưới */ }
     }
     let raw = [];
     if (HAS_HAN.test(q)) {
-      // Chữ Hán (giản thể hay phồn thể đều được): fetchHanEntries tự xử
-      // lý việc API chỉ có dữ liệu phồn thể + ghép từ thiếu.
-      raw = await fetchHanEntries(env, q);
-      if (raw.length === 0) {
-        const s = await apiGet(`/search?q=${encodeURIComponent(q)}&limit=10`);
-        if (s) raw = (Array.isArray(s.words) ? s.words : []).map(charToEntry).filter((e) => e.hanzi);
-      }
-    } else if (HAS_VIET.test(q)) {
-      // Việt → Trung theo CỤM: cách cũ dịch sang MỘT từ tiếng Anh rồi
-      // tìm theo tiếng Anh nên "nước Mỹ" hỏng. Nay dịch thẳng cả cụm
-      // sang GIẢN THỂ (tên nước dịch nguyên cụm: "nước Mỹ" → 美国;
-      // "nước" → 水), tra chữ Hán đó lấy pinyin + nghĩa chuẩn, rồi gộp
-      // thêm kết quả tìm theo tiếng Anh (khử trùng lặp).
-      // Hai lượt dịch (Việt->Trung, Việt->Anh) ĐỘC LẬP nhau: chạy
-      // SONG SONG thay vì chờ nhau nối tiếp như trước.
-      const [chineseRaw, englishRaw] = await Promise.all([
-        aiTranslate(env, q, "vi", "zh-Hans"),
-        aiTranslate(env, q, "vi", "en"),
-      ]);
-      const chineseQuery = (chineseRaw || "").trim();
-      const englishQuery = englishRaw || q;
-      // Chốt chặn chất lượng: bản dịch dạng CÂU dài/dấu câu (dịch vụ
-      // dịch dự phòng đôi khi dịch một từ thành cả câu) không được
-      // lọt vào đường tra chữ Hán — thà chỉ dùng đường tiếng Anh bên
-      // dưới còn hơn ghép chữ ra một "mục từ" rác.
-      const hanQuery =
-        chineseQuery && chineseQuery.length <= 8 && !/[。！？；：、,.!?;:]/.test(chineseQuery)
-          ? chineseQuery
-          : "";
-      // Đường tra chữ Hán và đường tìm theo tiếng Anh ĐỘC LẬP nhau:
-      // chạy SONG SONG, kết quả chính (chữ Hán) luôn đứng đầu.
-      const hanPromise = (async () => {
-        if (!hanQuery || !HAS_HAN.test(hanQuery)) return [];
-        // Dịch máy đôi khi cho dạng CỤM chứ không phải mục từ: vd
-        // "lễ phép" -> "有礼貌的" (cụm tính từ, API không có mục từ
-        // riêng) trong khi mục từ điển thật là danh từ gốc 礼貌 (có
-        // mục 禮貌, lǐmào). Sinh các ứng viên rút gọn theo quy tắc
-        // ngữ pháp chung (bỏ 的 ở cuối câu tính từ, bỏ động từ 有/是
-        // và trạng từ 很 ở đầu) rồi ƯU TIÊN ứng viên đầu tiên có MỤC
-        // TỪ THẬT trong API; không ứng viên nào có mục thật thì tra
-        // nguyên bản dịch qua đường ghép chữ như cũ (vd 你好, 学中文).
-        // Mọi ứng viên được thăm dò SONG SONG và ứng viên trúng được
-        // dùng luôn kết quả đã tra, không tra lại lần hai.
-        const candidates = [hanQuery];
-        const noDe = hanQuery.replace(/的$/, "");
-        if (noDe && noDe !== chineseQuery) candidates.push(noDe);
-        const coreWord = noDe.replace(/^(有|是|很)/, "");
-        if (coreWord && coreWord !== noDe && coreWord.length >= 2) candidates.push(coreWord);
-        const probes = await Promise.all(
-          candidates.map((c) => (c.length >= 2 ? probeWordEntry(env, c) : Promise.resolve(null))),
-        );
-        const hit = probes.find((p) => p);
-        if (hit) return [hit.entry, ...hit.components];
-        return fetchHanEntries(env, hanQuery);
-      })();
-      const [hanRaw, data] = await Promise.all([
-        hanPromise,
-        apiGet(`/search?q=${encodeURIComponent(englishQuery)}&limit=10`),
-      ]);
-      raw.push(...hanRaw);
-      if (data) {
-        const chars = Array.isArray(data.characters) ? data.characters : [];
-        const words = Array.isArray(data.words) ? data.words : [];
-        const seen = new Set(raw.map((e) => e.hanzi));
-        for (const e of [...words, ...chars].map(charToEntry)) {
-          if (e.hanzi && !seen.has(e.hanzi)) {
-            seen.add(e.hanzi);
-            raw.push(e);
+      if (q.length === 1) {
+        const data = await apiGet(`/characters/${encodeURIComponent(q)}`);
+        if (data) {
+          raw.push(charToEntry(data));
+          const examples = Array.isArray(data.example_words) ? data.example_words : [];
+          for (const w of examples.slice(0, 4)) {
+            const wd = await apiGet(`/words/${encodeURIComponent(w)}`);
+            if (wd) raw.push(charToEntry(wd));
           }
         }
+      } else {
+        const data = await apiGet(`/words/${encodeURIComponent(q)}`);
+        if (data) {
+          raw.push(charToEntry(data));
+          const chars = Array.isArray(data.characters) ? data.characters : [];
+          for (const c of chars) raw.push(charToEntry(c));
+        } else {
+          const s = await apiGet(`/search?q=${encodeURIComponent(q)}&limit=10`);
+          if (s) raw = (Array.isArray(s.words) ? s.words : []).map(charToEntry);
+        }
       }
-      raw = raw.slice(0, 10);
     } else {
-      const data = await apiGet(`/search?q=${encodeURIComponent(q)}&limit=10`);
+      let query = q;
+      if (HAS_VIET.test(q)) {
+        const en = await aiTranslate(env, q, "vi", "en");
+        if (en) query = en;
+      }
+      const data = await apiGet(`/search?q=${encodeURIComponent(query)}&limit=10`);
       if (data) {
         const chars = Array.isArray(data.characters) ? data.characters : [];
         const words = Array.isArray(data.words) ? data.words : [];
@@ -1048,21 +715,20 @@ const ACTIONS = {
       }
     }
     if (raw.length === 0) return { entries: [], failed: true };
-    // Làm giàu theo LÔ: đổi GIẢN THỂ + dịch nghĩa tiếng Việt cho mọi
-    // kết quả trong 2 lượt gọi dịch (thay vì ~2 lượt mỗi kết quả); lô
-    // lỗi (toàn null) thì lùi về dịch lẻ từng mục; mục nào vẫn không
-    // dịch được thì giữ gloss tiếng Anh như hành vi dự phòng cũ.
-    const simps = raw.map((e) => convertScript(e.hanzi, T2S_MAP));
-    let vis = await aiTranslateBatch(env, raw.map((e) => e.english), "en", "vi");
-    if (vis.every((s) => !s)) vis = await Promise.all(raw.map(async (e) => (e.english ? aiTranslate(env, e.english, "en", "vi") : null)));
-    const enriched = raw.map((e, i) => ({
-      hanzi: simps[i] || e.hanzi,
-      simplified: simps[i] || e.hanzi,
-      pinyin: e.pinyin,
-      vietnamese: vis[i] || e.english,
-      english: e.english,
-      pos: e.pos,
-    }));
+    // Dịch gloss Anh -> Việt bằng Workers AI nếu có binding AI; không có
+    // thì giữ gloss tiếng Anh (đúng hành vi dự phòng của bản gốc).
+    const enriched = [];
+    for (const e of raw) {
+      const vi = e.english ? await aiTranslate(env, e.english, "en", "vi") : null;
+      enriched.push({
+        hanzi: e.hanzi,
+        simplified: e.hanzi,
+        pinyin: e.pinyin,
+        vietnamese: vi || e.english,
+        english: e.english,
+        pos: e.pos,
+      });
+    }
     await run(db, "INSERT OR IGNORE INTO dict_cache (key, payload, created_at) VALUES (?, ?, ?)", cacheKey, JSON.stringify(enriched), Date.now());
     return { entries: enriched, failed: false };
   },
@@ -1223,12 +889,11 @@ async function handleActions(request, env) {
 // string/BigInt (int8) được đổi về Number, cột thực dạng string đổi
 // về Number — để JSON trả cho client giữ đúng kiểu như bản SQLite.
 //
-// Kết nối: qua client của @netlify/database (getDatabase — tự chọn
-// driver/pooled connection đúng môi trường), xem khối "Kết nối Netlify
-// Database" bên dưới để biết thứ tự ưu tiên và cơ chế retry. Kiểm thử
-// cục bộ: đặt globalThis.__DAMU_PG_QUERY__ = async (text, params) =>
-// ({ rows }) để tiêm một Postgres thật khác (harness dùng PGlite —
-// Postgres biên dịch WASM).
+// Kết nối: ưu tiên NETLIFY_DB_URL (Netlify tự cấp) -> getConnectionString()
+// của @netlify/database -> DATABASE_URL (phòng khi chủ web tự gắn một
+// Postgres khác). Kiểm thử cục bộ: đặt globalThis.__DAMU_PG_QUERY__ =
+// async (text, params) => ({ rows }) để tiêm một Postgres thật khác
+// (harness dùng PGlite — Postgres biên dịch WASM).
 // Dịch từ điển (tùy chọn): LIBRETRANSLATE_URL như bản cũ.
 // =====================================================================
 
@@ -1290,140 +955,31 @@ function toPg(rawSql) {
   return { text: sql + suffix, returningId };
 }
 
-// ---------------------------------------------------------------------
-// Kết nối Netlify Database (Postgres/Neon) — bản sửa lỗi timeout.
-//
-// Lỗi cũ: adapter tự mở `pg` Pool TCP trực tiếp bằng chuỗi NETLIFY_DB_URL
-// mà chủ web dán tay (endpoint TRỰC TIẾP của Neon, sslmode=require).
-// Database Neon ngủ khi không dùng; lần kết nối TCP đầu tiên phải đánh
-// thức compute nên hay vượt quá connectionTimeoutMillis -> "Connection
-// terminated due to connection timeout", và vì request chết ngay ở câu
-// query đầu tiên nên bảng không bao giờ được tạo (database 0 bảng).
-//
-// Cách nối đúng cho Functions (theo tài liệu Netlify Database):
-//   1. Ưu tiên client của chính `@netlify/database` — getDatabase() tự
-//      chọn driver theo môi trường chạy. Trong Functions, Netlify đặt
-//      NETLIFY_DB_DRIVER=serverless và client chạy query qua HTTPS
-//      (Neon HTTP driver): không giữ kết nối TCP, không dính timeout
-//      đánh thức compute kiểu cũ. Nếu driver là "server" thì .pool của
-//      nó là pg.Pool đã được Netlify cấu hình sẵn (pooled endpoint +
-//      sslmode nâng lên verify-full).
-//   2. getDatabase() không tự cấu hình được (hàm chạy ở chế độ Lambda
-//      compatibility / ngoài Netlify) -> gọi lại với connectionString
-//      lấy thẳng từ process.env.NETLIFY_DB_URL / DATABASE_URL.
-//   3. Vẫn không được -> pg.Pool tự dựng làm phương án cuối, nhưng
-//      chuỗi nối được chuẩn hoá trước: host Neon trực tiếp được đổi
-//      sang endpoint POOLED (-pooler) và sslmode=require được nâng
-//      thành verify-full như chính @netlify/database vẫn làm.
-// Mọi query đều qua withRetry: lỗi kết nối tạm thời (timeout, reset,
-// compute đang thức dậy 57P03, fetch lỗi) được thử lại tối đa 4 lần
-// với backoff tăng dần, tổng thời gian chờ vẫn nằm trong giới hạn của
-// một Function invocation.
-// ---------------------------------------------------------------------
-
-const TRANSIENT_DB_ERROR =
-  /timeout|timed out|connection terminated|connection reset|econnreset|econnrefused|econnaborted|socket hang up|fetch failed|network|57P03|cannot_connect_now|server is not ready|cold start|waking up/i;
-
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function withRetry(fn) {
-  const delays = [350, 900, 1800];
-  let lastError = null;
-  for (let attempt = 0; attempt <= delays.length; attempt++) {
-    try {
-      return await fn();
-    } catch (e) {
-      lastError = e;
-      const msg = `${e?.code ?? ""} ${e instanceof Error ? e.message : String(e)}`;
-      if (attempt === delays.length || !TRANSIENT_DB_ERROR.test(msg)) throw e;
-      await sleep(delays[attempt]);
-    }
-  }
-  throw lastError;
-}
-
-/** Chuẩn hoá chuỗi nối cho pg.Pool tự dựng: pooled endpoint + SSL rõ ràng. */
-function normalizeConnectionString(raw) {
-  let url;
-  try {
-    url = new URL(raw);
-  } catch {
-    return raw;
-  }
-  // Neon: endpoint trực tiếp (ep-xxx.<region>.aws.neon.tech) -> pooled
-  // (ep-xxx-pooler.<region>.aws.neon.tech). Functions chạy ngắn hạn
-  // nên luôn nối qua pooler, tránh tranh chấp giới hạn kết nối trực tiếp.
-  if (url.hostname.endsWith(".neon.tech") && !url.hostname.includes("-pooler")) {
-    url.hostname = url.hostname.replace(/^([^.]+)/, "$1-pooler");
-  }
-  const sslMode = url.searchParams.get("sslmode");
-  if (sslMode === "require" || sslMode === "prefer" || sslMode === "verify-ca") {
-    url.searchParams.set("sslmode", "verify-full");
-  }
-  return url.toString();
-}
-
-function envConnectionString() {
-  return process.env.NETLIFY_DB_URL || process.env.DATABASE_URL || "";
-}
-
-const DB_MISSING_MESSAGE =
-  "Máy chủ chưa nhận được cơ sở dữ liệu Netlify Database (biến NETLIFY_DB_URL chưa được cấp). " +
-  "Chủ web deploy lại gói damu mới nhất — Netlify tự tạo database khi thấy gói " +
-  "@netlify/database trong gói — rồi thử lại nhé.";
-
-let rawQueryFn = null;
-function buildRawQueryFn() {
-  // (1) Client chính thức của @netlify/database.
-  const attempts = [undefined];
-  const cs = envConnectionString();
-  if (cs) attempts.push({ connectionString: cs });
-  for (const opts of attempts) {
-    try {
-      const db = opts ? getDatabase(opts) : getDatabase();
-      if (db && db.driver === "serverless" && db.httpClient) {
-        // Neon HTTP driver: mỗi query là một HTTPS request, .query()
-        // mặc định trả thẳng mảng rows.
-        const http = db.httpClient;
-        return async (text, params) => {
-          const res = await http.query(text, params ?? []);
-          const rows = Array.isArray(res) ? res : (res?.rows ?? []);
-          return { rows };
-        };
+let pgPool = null;
+function productionQuery() {
+  if (!pgPool) {
+    let cs = process.env.NETLIFY_DB_URL || "";
+    if (!cs) {
+      try {
+        cs = getConnectionString() || "";
+      } catch {
+        cs = "";
       }
-      if (db && db.pool && typeof db.pool.query === "function") {
-        const pool = db.pool;
-        if (typeof pool.on === "function") pool.on("error", () => {});
-        return async (text, params) => {
-          const res = await pool.query(text, params);
-          return { rows: res.rows };
-        };
-      }
-    } catch {
-      // thử phương án tiếp theo
     }
+    if (!cs) cs = process.env.DATABASE_URL || "";
+    if (!cs) {
+      throw new Error(
+        "Máy chủ chưa nhận được cơ sở dữ liệu Netlify Database (biến NETLIFY_DB_URL chưa được cấp). " +
+          "Chủ web deploy lại thư mục gói damu-netlify mới nhất — Netlify tự tạo database khi thấy gói " +
+          "@netlify/database trong gói — rồi thử lại nhé.",
+      );
+    }
+    pgPool = new Pool({ connectionString: cs, max: 3, idleTimeoutMillis: 20000, connectionTimeoutMillis: 10000 });
   }
-  // (2) pg.Pool tự dựng với chuỗi nối đã chuẩn hoá (pooled + SSL).
-  if (!cs) throw new Error(DB_MISSING_MESSAGE);
-  const pool = new Pool({
-    connectionString: normalizeConnectionString(cs),
-    max: 3,
-    idleTimeoutMillis: 20000,
-    connectionTimeoutMillis: 8000,
-  });
-  pool.on("error", () => {});
   return async (text, params) => {
-    const res = await pool.query(text, params);
+    const res = await pgPool.query(text, params);
     return { rows: res.rows };
   };
-}
-
-function productionQuery() {
-  if (!rawQueryFn) rawQueryFn = buildRawQueryFn();
-  const raw = rawQueryFn;
-  return (text, params) => withRetry(() => raw(text, params));
 }
 
 function getQueryFn() {
@@ -1476,8 +1032,8 @@ function createDamuEnv() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           q: text,
-          source: sourceLang,
-          target: targetLang,
+          source: sourceLang === "vi" ? "vi" : "en",
+          target: targetLang === "vi" ? "vi" : "en",
           format: "text",
           ...(process.env.LIBRETRANSLATE_API_KEY ? { api_key: process.env.LIBRETRANSLATE_API_KEY } : {}),
         }),

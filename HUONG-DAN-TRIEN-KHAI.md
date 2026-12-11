@@ -45,18 +45,6 @@ bản mới đè lên:
    bản mới không dùng nữa.
 3. Nếu chưa thấy `NETLIFY_DB_URL`: vào **Deploys → Trigger deploy →
    Deploy site** một lần nữa để Netlify cấp database, rồi kiểm tra lại.
-4. **Nếu trước đây bạn từng TỰ THÊM biến `NETLIFY_DB_URL` bằng cách dán
-   connection string copy từ mục Database:** bản này đã sửa để Function
-   tự nối đúng cách (qua client của `@netlify/database`, tự chuyển
-   sang kết nối pooled + thử lại khi database đang "ngủ"), nên KHÔNG
-   cần dán lại gì nữa. Tốt nhất là XÓA biến tự thêm đó đi để Netlify
-   dùng biến hệ thống của database đã nối với site — tránh hai biến
-   trùng tên đè nhau.
-5. Lỗi cũ "Connection terminated due to connection timeout" và
-   database có 0 bảng: nguyên nhân là Function cũ nối TCP trực tiếp
-   vào endpoint thường của Neon trong lúc database đang ngủ. Bản này
-   nối qua client chính thức của Netlify Database nên đăng ký đầu
-   tiên sẽ tự tạo đủ 12 bảng — không cần chạy SQL tay.
 
 Lưu ý nhỏ: Netlify Database tính vào credits của gói Netlify (gói Free
 có sẵn credits hằng tháng) — dùng cá nhân/lớp học nhỏ thì rất nhẹ,
