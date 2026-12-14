@@ -45,9 +45,9 @@ const ITEMS = {
   "hang-rao": { kind: "decor", price: 60, cell: 7, name: "Hàng rào gỗ" },
   "cay-lon": { kind: "decor", price: 80, cell: 6, name: "Cây xanh lớn" },
   "ho-nuoc": { kind: "decor", price: 120, cell: 8, name: "Hồ sen nhỏ" },
-  "nha-go": { kind: "decor", price: 150, house: true, cell: 9, name: "Nhà gỗ" },
-  "nha-xinh": { kind: "decor", price: 300, house: true, cell: 10, name: "Nhà xinh" },
-  "lau-dai": { kind: "decor", price: 500, house: true, cell: 11, name: "Lâu đài hồng" },
+  "nha-go": { kind: "decor", price: 150, house: true, houseBonus: 1, cell: 9, name: "Nhà gỗ" },
+  "nha-xinh": { kind: "decor", price: 300, house: true, houseBonus: 2, cell: 10, name: "Nhà xinh" },
+  "lau-dai": { kind: "decor", price: 500, house: true, houseBonus: 4, cell: 11, name: "Lâu đài hồng" },
 };
 
 function stageOf(xp) {
@@ -72,6 +72,8 @@ const SCHEMA_STATEMENTS = [
   "CREATE TABLE IF NOT EXISTS vocab_sets (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, name TEXT NOT NULL, created_at INTEGER NOT NULL)",
   "CREATE TABLE IF NOT EXISTS vocab_words (id INTEGER PRIMARY KEY AUTOINCREMENT, set_id INTEGER NOT NULL, hanzi TEXT NOT NULL, simplified TEXT NOT NULL DEFAULT '', pinyin TEXT NOT NULL DEFAULT '', meaning TEXT NOT NULL DEFAULT '')",
   "CREATE TABLE IF NOT EXISTS dict_cache (key TEXT PRIMARY KEY, payload TEXT NOT NULL, created_at INTEGER NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS user_logos (user_id INTEGER PRIMARY KEY, species TEXT NOT NULL, stage INTEGER NOT NULL DEFAULT 3, bg TEXT NOT NULL DEFAULT '#ffe3d3', name TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS radical_door_state (user_id INTEGER PRIMARY KEY, queue TEXT NOT NULL DEFAULT '[]', updated_at INTEGER NOT NULL)",
 ];
 
 let schemaReady = false;
@@ -185,6 +187,29 @@ function petView(pet, hasHouse) {
   };
 }
 
+/** Thưởng cá nhờ nhà đã sở hữu (kho + nhà từng đặt trong vườn cũ):
+ *  Nhà gỗ +1, Nhà xinh +2, Lâu đài hồng +4 cho mỗi lần nhận thưởng. */
+function houseBonusOf(ownedKeys) {
+  let bonus = 0;
+  let houseName = null;
+  for (const key of ownedKeys) {
+    const item = ITEMS[key];
+    if (item?.houseBonus && item.houseBonus > bonus) {
+      bonus = item.houseBonus;
+      houseName = item.name;
+    }
+  }
+  return { bonus, houseName };
+}
+async function loadHouseBonus(db, userId) {
+  const inv = await qAll(db, "SELECT item_key, qty FROM inventory WHERE user_id = ?", userId);
+  const gardenRows = await qAll(db, "SELECT item_key FROM garden WHERE user_id = ?", userId);
+  const owned = [];
+  for (const i of inv) if (i.qty > 0) owned.push(i.item_key);
+  for (const g of gardenRows) owned.push(g.item_key);
+  return houseBonusOf(owned);
+}
+
 // ---------------------------------------------------------------------
 // Google sign-in: xác thực ID token qua tokeninfo (giống bản gốc)
 // ---------------------------------------------------------------------
@@ -241,13 +266,16 @@ function charToEntry(c) {
 const HAS_HAN = /[㐀-鿿]/;
 const HAS_VIET = /[àáâãèéêìíòóôõùúăđĩũơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹÀÁÂÃÈÉÊÌÍÒÓÔÕÙÚĂĐĨŨƠƯẠẢẤẦẨẪẬẮẰẲẴẶẸẺẼẾỀỂỄỆỈỊỌỎỐỒỔỖỘỚỜỞỠỢỤỦỨỪỬỮỰỲỴỶỸ]/;
 
-/** Dịch một câu Anh -> Việt (hoặc Việt -> Anh) bằng Workers AI nếu có. */
+/** Dịch bằng Workers AI nếu có binding; không có thì dùng nguồn dịch
+ *  tích hợp (endpoint dịch công khai của Google Translate, không cần
+ *  cấu hình/key) để bản Netlify tra Việt <-> Trung được ngay. Mã ngôn
+ *  ngữ: vi, en, zh-CN (giản thể), zh-TW (phồn thể). */
 async function aiTranslate(env, text, sourceLang, targetLang) {
-  if (!env || !text) return null;
+  if (!env || !text) return builtinTranslate(text, sourceLang, targetLang);
   if (typeof env.TRANSLATE === "function") {
     try { const t = await env.TRANSLATE(text, sourceLang, targetLang); if (t) return t; } catch { /* thử nguồn tiếp */ }
   }
-  if (!env.AI) return null;
+  if (!env.AI) return builtinTranslate(text, sourceLang, targetLang);
   try {
     const out = await env.AI.run("@cf/meta/m2m100-1.2b", {
       text,
@@ -255,10 +283,127 @@ async function aiTranslate(env, text, sourceLang, targetLang) {
       target_lang: targetLang,
     });
     const t = String(out?.translated_text ?? "").trim();
+    if (t) return t;
+  } catch {
+    // thử nguồn tích hợp bên dưới
+  }
+  return builtinTranslate(text, sourceLang, targetLang);
+}
+async function builtinTranslate(text, sourceLang, targetLang) {
+  if (!text) return null;
+  try {
+    const url =
+      "https://translate.googleapis.com/translate_a/single?client=gtx&dt=t" +
+      `&sl=${encodeURIComponent(sourceLang)}&tl=${encodeURIComponent(targetLang)}` +
+      `&q=${encodeURIComponent(text)}`;
+    const res = await fetch(url, {
+      headers: { "User-Agent": "Mozilla/5.0" },
+      signal: AbortSignal.timeout(9000),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const parts = Array.isArray(data?.[0]) ? data[0] : [];
+    const t = parts.map((seg) => String(seg?.[0] ?? "")).join("").trim();
     return t || null;
   } catch {
     return null;
   }
+}
+/** Đổi chữ Hán sang phồn thể (API từ điển Đài Loan chỉ nhận phồn thể). */
+async function toTraditional(env, text) {
+  const t = await aiTranslate(env, text, "zh-CN", "zh-TW");
+  return (t && t.trim()) || text;
+}
+/** Đổi chữ Hán sang giản thể (damu chỉ hiển thị giản thể). */
+async function toSimplified(env, text) {
+  const t = await aiTranslate(env, text, "zh-TW", "zh-CN");
+  return (t && t.trim()) || text;
+}
+/** Tra một từ nhiều chữ trong API; kèm các chữ thành phần. */
+async function lookupWord(text) {
+  const d = await apiGet(`/words/${encodeURIComponent(text)}`);
+  if (!d) return null;
+  const entry = charToEntry(d);
+  if (!entry.hanzi) return null;
+  const components = (Array.isArray(d.characters) ? d.characters : [])
+    .map(charToEntry)
+    .filter((c) => c.hanzi && c.hanzi !== entry.hanzi);
+  return { entry, components };
+}
+/** Tra một chữ đơn; kèm tối đa 4 từ ví dụ (tải song song). */
+async function lookupChar(text) {
+  const d = await apiGet(`/characters/${encodeURIComponent(text)}`);
+  if (!d) return null;
+  const entry = charToEntry(d);
+  if (!entry.hanzi) return null;
+  const words = Array.isArray(d.example_words) ? d.example_words : [];
+  const fetched = await Promise.all(
+    words.slice(0, 4).map(async (w) => {
+      const wd = await apiGet(`/words/${encodeURIComponent(w)}`);
+      if (!wd) return null;
+      const e = charToEntry(wd);
+      return e.hanzi ? e : null;
+    }),
+  );
+  return { entry, examples: fetched.filter(Boolean) };
+}
+/** Ứng viên rút gọn từ bản dịch dạng cụm: 有礼貌的 -> 礼貌 (bỏ 的 cuối,
+ *  bỏ 有/是/很 đầu) để khớp mục từ thật trong API. */
+function chineseCandidates(chinese) {
+  const text = String(chinese ?? "").trim();
+  const out = [];
+  const push = (v) => { if (v && HAS_HAN.test(v) && !out.includes(v)) out.push(v); };
+  let t = text.replace(/[。．.，,、；;：:！!？?\s]+$/u, "");
+  push(t);
+  if (t.endsWith("的")) { t = t.slice(0, -1); push(t); }
+  for (const head of ["有", "是", "很"]) {
+    if (t.startsWith(head) && t.length > 1) push(t.slice(1));
+  }
+  // Ưu tiên ứng viên ngắn có mục từ thật: thử bản rút gọn trước bản cụm.
+  return out.sort((a, b) => a.length - b.length);
+}
+/** Mục từ cho chữ/từ Hán bất kỳ (giản hay phồn): nguyên văn -> phồn
+ *  thể -> ghép từ từng chữ nếu API thiếu mục riêng (vd 你好). */
+async function fetchHanEntries(env, hanText) {
+  const text = String(hanText ?? "").trim();
+  if (!text) return [];
+  if ([...text].length === 1) {
+    const direct = await lookupChar(text);
+    if (direct) return [direct.entry, ...direct.examples];
+    const trad = await toTraditional(env, text);
+    if (trad !== text && [...trad].length === 1) {
+      const viaTrad = await lookupChar(trad);
+      if (viaTrad) return [viaTrad.entry, ...viaTrad.examples];
+    }
+    return [];
+  }
+  const direct = await lookupWord(text);
+  if (direct) return [direct.entry, ...direct.components];
+  const trad = await toTraditional(env, text);
+  const base = trad && trad !== text ? trad : text;
+  if (base !== text) {
+    const viaTrad = await lookupWord(base);
+    if (viaTrad) return [viaTrad.entry, ...viaTrad.components];
+  }
+  const chars = [...base];
+  const fetchedChars = await Promise.all(
+    chars.map((ch) => apiGet(`/characters/${encodeURIComponent(ch)}`)),
+  );
+  const charEntries = [];
+  for (const cd of fetchedChars) {
+    if (!cd) return [];
+    const e = charToEntry(cd);
+    if (!e.hanzi) return [];
+    charEntries.push(e);
+  }
+  const gloss = await aiTranslate(env, text, "zh-CN", "en");
+  const head = {
+    hanzi: base,
+    pinyin: charEntries.map((c) => c.pinyin).join(""),
+    english: gloss || charEntries.map((c) => c.english).join("; "),
+    pos: "",
+  };
+  return [head, ...charEntries];
 }
 
 // Phát âm: Baidu Fanyi TTS -> Google Translate TTS (giống bản gốc, bỏ
@@ -427,8 +572,9 @@ const ACTIONS = {
     const claims = await qAll(db, "SELECT kind FROM daily_claims WHERE user_id = ? AND day = ?", userId, day);
     const sessions = await qAll(db, "SELECT id FROM study_sessions WHERE user_id = ? AND day = ?", userId, day);
     const inv = await qAll(db, "SELECT item_key, qty FROM inventory WHERE user_id = ?", userId);
-    const gardenRows = await qAll(db, "SELECT * FROM garden WHERE user_id = ?", userId);
-    const hasHouse = gardenRows.some((g) => ITEMS[g.item_key]?.house);
+    const { bonus: houseBonus, houseName } = await loadHouseBonus(db, userId);
+    const hasHouse = houseBonus > 0;
+    const logo = await q1(db, "SELECT species, stage, bg, name FROM user_logos WHERE user_id = ?", userId);
     const sessionsToday = sessions.length;
     const nextAt = [5, 10, 20].find((m) => sessionsToday < m) ?? null;
     return {
@@ -441,11 +587,11 @@ const ACTIONS = {
       nextSessionReward: sessionReward(sessionsToday + 1).reward,
       nextMilestoneAt: nextAt,
       inventory: inv.filter((i) => i.qty > 0).map((i) => ({ itemKey: i.item_key, qty: i.qty })),
-      petLayout:
-        pet && pet.layout_x !== null && pet.layout_y !== null && pet.layout_w !== null
-          ? { x: pet.layout_x, y: pet.layout_y, w: pet.layout_w, z: pet.layout_z ?? 10 }
-          : null,
-      garden: gardenRows.map((g) => ({ itemKey: g.item_key, slot: g.slot, x: g.x, y: g.y, w: g.w, z: g.z })),
+      houseBonus,
+      houseName,
+      logo: logo
+        ? { species: logo.species, stage: logo.stage, bg: logo.bg, name: logo.name }
+        : null,
     };
   },
 
@@ -461,12 +607,13 @@ const ACTIONS = {
     );
     if (existing) {
       const wallet = await q1(db, "SELECT fish FROM wallets WHERE user_id = ?", userId);
-      return { fishEarned: 0, fish: wallet?.fish ?? 0, already: true };
+      return { fishEarned: 0, houseBonus: 0, fish: wallet?.fish ?? 0, already: true };
     }
     await run(db, "INSERT INTO daily_claims (user_id, day, kind) VALUES (?, ?, ?)", userId, day, args.kind);
-    const earned = args.kind === "login" ? LOGIN_FISH : SHARE_FISH;
+    const { bonus: houseBonus } = await loadHouseBonus(db, userId);
+    const earned = (args.kind === "login" ? LOGIN_FISH : SHARE_FISH) + houseBonus;
     const fish = await addFish(db, userId, earned);
-    return { fishEarned: earned, fish, already: false };
+    return { fishEarned: earned, houseBonus, fish, already: false };
   },
 
   async completeStudySession(env, args) {
@@ -477,7 +624,8 @@ const ACTIONS = {
     const before = await qAll(db, "SELECT id FROM study_sessions WHERE user_id = ? AND day = ?", userId, day);
     const sessionNumber = before.length + 1;
     const { reward, milestone } = sessionReward(sessionNumber);
-    const earned = reward + milestone;
+    const { bonus: houseBonus } = await loadHouseBonus(db, userId);
+    const earned = reward + milestone + houseBonus;
     await run(
       db,
       "INSERT INTO study_sessions (user_id, day, kind, fish_earned, created_at) VALUES (?, ?, ?, ?, ?)",
@@ -486,7 +634,7 @@ const ACTIONS = {
     const fish = await addFish(db, userId, earned);
     const pet = await loadPet(db, userId);
     if (pet) await run(db, "UPDATE pets SET xp = ? WHERE user_id = ?", pet.xp + 5, userId);
-    return { fishEarned: earned, milestoneBonus: milestone, fish, sessionsToday: sessionNumber };
+    return { fishEarned: earned, milestoneBonus: milestone, houseBonus, fish, sessionsToday: sessionNumber };
   },
 
   async feedPet(env, args) {
@@ -519,75 +667,27 @@ const ACTIONS = {
     return { ok: true, fish: next };
   },
 
-  async placeInGarden(env, args) {
+  async saveLogo(env, args) {
     const db = env.DB;
     const userId = await requireUser(db, args.token);
-    const item = ITEMS[String(args.itemKey ?? "")];
-    if (!item || item.kind !== "decor") throw new Error("Vật phẩm này không đặt vào vườn được.");
-    const slot = num(args.slot, 0, 11, "Ô vườn");
-    const pet = await loadPet(db, userId);
-    if (!pet) throw new Error("Bạn chưa chọn thú.");
-    if (stageOf(pet.xp) < 3) throw new Error("Thú trưởng thành (giai đoạn 3) mới xây được không gian.");
-    const occupied = await q1(db, "SELECT id FROM garden WHERE user_id = ? AND slot = ?", userId, slot);
-    if (occupied) throw new Error("Ô này đã có đồ rồi.");
-    const inv = await q1(db, "SELECT qty FROM inventory WHERE user_id = ? AND item_key = ?", userId, args.itemKey);
-    if (!inv || inv.qty <= 0) throw new Error("Bạn chưa có vật phẩm này.");
-    const gardenBefore = await qAll(db, "SELECT item_key FROM garden WHERE user_id = ?", userId);
-    const firstHouse = !!item.house && !gardenBefore.some((g) => ITEMS[g.item_key]?.house);
-    await changeInventory(db, userId, String(args.itemKey), -1);
+    const species = str(args.species, 1, 40, "Loài thú");
+    if (!SPECIES.includes(species)) throw new Error("Chưa có loài thú này.");
+    const stage = Math.trunc(num(args.stage, 1, 3, "Giai đoạn"));
+    const bg = str(args.bg, 7, 7, "Màu nền");
+    if (!/^#[0-9a-fA-F]{6}$/.test(bg)) throw new Error("Màu nền chưa hợp lệ.");
+    const name = typeof args.name === "string" ? args.name.trim().slice(0, 16) : "";
     await run(
       db,
-      "INSERT INTO garden (user_id, item_key, slot, x, y, w, z) VALUES (?, ?, ?, ?, ?, ?, ?)",
-      userId, String(args.itemKey), slot,
-      args.x === undefined ? null : num(args.x, 0, 100, "Vị trí"),
-      args.y === undefined ? null : num(args.y, -10, 90, "Vị trí"),
-      args.w === undefined ? null : num(args.w, 5, 60, "Kích thước"),
-      args.z === undefined ? null : Math.trunc(num(args.z, -50, 200, "Lớp")),
-    );
-    return { ok: true, firstHouse };
-  },
-
-  async saveGardenLayout(env, args) {
-    const db = env.DB;
-    const userId = await requireUser(db, args.token);
-    if (!Array.isArray(args.items) || args.items.length > 12) throw new Error("Bố cục chưa hợp lệ.");
-    const rows = await qAll(db, "SELECT id, slot FROM garden WHERE user_id = ?", userId);
-    const bySlot = new Map(rows.map((r) => [r.slot, r]));
-    const stmts = [];
-    for (const it of args.items) {
-      const row = bySlot.get(it.slot);
-      if (!row) continue;
-      stmts.push(
-        db.prepare("UPDATE garden SET x = ?, y = ?, w = ?, z = ? WHERE id = ?").bind(
-          num(it.x, 0, 100, "Vị trí"), num(it.y, -10, 90, "Vị trí"),
-          num(it.w, 5, 60, "Kích thước"), Math.trunc(num(it.z, -50, 200, "Lớp")), row.id,
-        ),
-      );
-    }
-    if (stmts.length) await db.batch(stmts);
-    return { ok: true };
-  },
-
-  async savePetLayout(env, args) {
-    const db = env.DB;
-    const userId = await requireUser(db, args.token);
-    await run(
-      db,
-      "UPDATE pets SET layout_x = ?, layout_y = ?, layout_w = ?, layout_z = ? WHERE user_id = ?",
-      num(args.x, 0, 100, "Vị trí"), num(args.y, -10, 90, "Vị trí"),
-      num(args.w, 5, 60, "Kích thước"), Math.trunc(num(args.z, -50, 200, "Lớp")), userId,
+      "INSERT INTO user_logos (user_id, species, stage, bg, name, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET species = excluded.species, stage = excluded.stage, bg = excluded.bg, name = excluded.name, updated_at = excluded.updated_at",
+      userId, species, stage, bg, name, Date.now(),
     );
     return { ok: true };
   },
 
-  async removeFromGarden(env, args) {
+  async clearLogo(env, args) {
     const db = env.DB;
     const userId = await requireUser(db, args.token);
-    const slot = num(args.slot, 0, 11, "Ô vườn");
-    const row = await q1(db, "SELECT * FROM garden WHERE user_id = ? AND slot = ?", userId, slot);
-    if (!row) throw new Error("Ô này đang trống.");
-    await run(db, "DELETE FROM garden WHERE id = ?", row.id);
-    await changeInventory(db, userId, row.item_key, 1);
+    await run(db, "DELETE FROM user_logos WHERE user_id = ?", userId);
     return { ok: true };
   },
 
@@ -595,7 +695,7 @@ const ACTIONS = {
     return {
       items: Object.entries(ITEMS).map(([key, it]) => ({
         key, name: it.name, kind: it.kind, price: it.price, cell: it.cell,
-        house: !!it.house, hunger: it.hunger ?? 0, xp: it.xp ?? 0,
+        house: !!it.house, houseBonus: it.houseBonus ?? 0, hunger: it.hunger ?? 0, xp: it.xp ?? 0,
       })),
     };
   },
@@ -638,22 +738,62 @@ const ACTIONS = {
     return { ok: true };
   },
 
+  async getRadicalDoorState(env, args) {
+    const db = env.DB;
+    const userId = await requireUser(db, args.token);
+    const row = await q1(db, "SELECT queue FROM radical_door_state WHERE user_id = ?", userId);
+    let queue = [];
+    try {
+      const parsed = JSON.parse(row?.queue ?? "[]");
+      if (Array.isArray(parsed)) {
+        queue = parsed.filter((n) => Number.isInteger(n) && n >= 1 && n <= 540);
+      }
+    } catch { queue = []; }
+    return { queue };
+  },
+
+  async saveRadicalDoorState(env, args) {
+    const db = env.DB;
+    const userId = await requireUser(db, args.token);
+    if (!Array.isArray(args.queue) || args.queue.length > 10) {
+      throw new Error("Hàng đợi ôn lại chưa hợp lệ.");
+    }
+    const queue = [...new Set(args.queue.map((n) => Math.trunc(num(n, 1, 540, "Bộ thủ"))))];
+    await run(
+      db,
+      "INSERT INTO radical_door_state (user_id, queue, updated_at) VALUES (?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET queue = excluded.queue, updated_at = excluded.updated_at",
+      userId, JSON.stringify(queue), Date.now(),
+    );
+    return { ok: true, queue };
+  },
+
   async dictSuggest(env, args) {
     const db = env.DB;
     await requireUser(db, args.token);
     const q = str(args.query, 1, 40, "Từ tra").trim();
-    const cacheKey = `sug:${q.toLowerCase()}`;
+    // Cache v2: gợi ý chỉ hiện GIẢN THỂ và đi theo nghĩa tiếng Việt.
+    const cacheKey = `sug:v2:${q.toLowerCase()}`;
     const cached = await q1(db, "SELECT payload FROM dict_cache WHERE key = ?", cacheKey);
     if (cached) {
       try { return { suggestions: JSON.parse(cached.payload) }; } catch { /* lấy lại bên dưới */ }
     }
     let out = [];
-    if (HAS_HAN.test(q)) {
-      const data = await apiGet(q.length > 1 ? `/words/${encodeURIComponent(q)}` : `/characters/${encodeURIComponent(q)}`);
-      if (data) {
-        const e = charToEntry(data);
-        if (e.hanzi) out = [{ hanzi: e.hanzi, pinyin: e.pinyin }];
+    if (HAS_VIET.test(q)) {
+      // Gõ tiếng Việt: dịch cả cụm sang giản thể rồi lấy mục từ của
+      // chữ đó (nướ -> nước -> 水), không khớp pinyin như trước.
+      const chinese = await aiTranslate(env, q, "vi", "zh-CN");
+      if (chinese && HAS_HAN.test(chinese)) {
+        for (const cand of chineseCandidates(chinese)) {
+          const entries = await fetchHanEntries(env, cand);
+          if (entries.length > 0) {
+            out = entries.slice(0, 4).map((e) => ({ hanzi: e.hanzi, pinyin: e.pinyin }));
+            break;
+          }
+        }
       }
+    } else if (HAS_HAN.test(q)) {
+      const entries = await fetchHanEntries(env, q);
+      out = entries.slice(0, 4).map((e) => ({ hanzi: e.hanzi, pinyin: e.pinyin }));
     } else {
       const data = await apiGet(`/search?q=${encodeURIComponent(q)}&limit=8`);
       if (data) {
@@ -661,10 +801,14 @@ const ACTIONS = {
         const words = Array.isArray(data.words) ? data.words : [];
         out = [...words, ...chars]
           .map((c) => { const e = charToEntry(c); return { hanzi: e.hanzi, pinyin: e.pinyin }; })
-          .filter((s) => s.hanzi)
+          .filter((x) => x.hanzi)
           .slice(0, 8);
       }
     }
+    // Đổi mọi gợi ý sang giản thể trước khi cache/hiển thị.
+    out = await Promise.all(
+      out.map(async (x) => ({ hanzi: await toSimplified(env, x.hanzi), pinyin: x.pinyin })),
+    );
     await run(db, "INSERT OR IGNORE INTO dict_cache (key, payload, created_at) VALUES (?, ?, ?)", cacheKey, JSON.stringify(out), Date.now());
     return { suggestions: out };
   },
@@ -673,41 +817,58 @@ const ACTIONS = {
     const db = env.DB;
     await requireUser(db, args.token);
     const q = str(args.query, 1, 60, "Từ tra").trim();
-    const cacheKey = `dict:${q.toLowerCase()}`;
+    // Cache "simp": kết quả chỉ hiện chữ GIẢN THỂ.
+    const cacheKey = `dict:simp:${q.toLowerCase()}`;
     const cached = await q1(db, "SELECT payload FROM dict_cache WHERE key = ?", cacheKey);
     if (cached) {
       try { return { entries: JSON.parse(cached.payload), failed: false }; } catch { /* lấy lại bên dưới */ }
     }
     let raw = [];
     if (HAS_HAN.test(q)) {
-      if (q.length === 1) {
-        const data = await apiGet(`/characters/${encodeURIComponent(q)}`);
-        if (data) {
-          raw.push(charToEntry(data));
-          const examples = Array.isArray(data.example_words) ? data.example_words : [];
-          for (const w of examples.slice(0, 4)) {
-            const wd = await apiGet(`/words/${encodeURIComponent(w)}`);
-            if (wd) raw.push(charToEntry(wd));
+      raw = await fetchHanEntries(env, q);
+      if (raw.length === 0) {
+        const sdata = await apiGet(`/search?q=${encodeURIComponent(q)}&limit=10`);
+        if (sdata) {
+          const words = Array.isArray(sdata.words) ? sdata.words : [];
+          raw = words.map(charToEntry).filter((e) => e.hanzi);
+        }
+      }
+    } else if (HAS_VIET.test(q)) {
+      // Việt -> Trung: dịch thẳng cả cụm sang giản thể (nước Mỹ ->
+      // 美国, lễ phép -> 有礼貌的 -> ứng viên 礼貌), tra chữ Hán đó lấy
+      // pinyin/nghĩa chuẩn, gộp thêm kết quả tìm theo tiếng Anh.
+      const [chinese, english] = await Promise.all([
+        aiTranslate(env, q, "vi", "zh-CN"),
+        aiTranslate(env, q, "vi", "en"),
+      ]);
+      const englishQuery = (english && english.trim()) || q;
+      const hanPromise = (async () => {
+        if (!chinese || !HAS_HAN.test(chinese)) return [];
+        for (const cand of chineseCandidates(chinese)) {
+          const entries = await fetchHanEntries(env, cand);
+          if (entries.length > 0) return entries;
+        }
+        return [];
+      })();
+      const [hanEntries, data] = await Promise.all([
+        hanPromise,
+        apiGet(`/search?q=${encodeURIComponent(englishQuery)}&limit=10`),
+      ]);
+      raw.push(...hanEntries);
+      if (data) {
+        const chars = Array.isArray(data.characters) ? data.characters : [];
+        const words = Array.isArray(data.words) ? data.words : [];
+        const seen = new Set(raw.map((e) => e.hanzi));
+        for (const e of [...words, ...chars].map(charToEntry)) {
+          if (e.hanzi && !seen.has(e.hanzi)) {
+            seen.add(e.hanzi);
+            raw.push(e);
           }
         }
-      } else {
-        const data = await apiGet(`/words/${encodeURIComponent(q)}`);
-        if (data) {
-          raw.push(charToEntry(data));
-          const chars = Array.isArray(data.characters) ? data.characters : [];
-          for (const c of chars) raw.push(charToEntry(c));
-        } else {
-          const s = await apiGet(`/search?q=${encodeURIComponent(q)}&limit=10`);
-          if (s) raw = (Array.isArray(s.words) ? s.words : []).map(charToEntry);
-        }
       }
+      raw = raw.slice(0, 10);
     } else {
-      let query = q;
-      if (HAS_VIET.test(q)) {
-        const en = await aiTranslate(env, q, "vi", "en");
-        if (en) query = en;
-      }
-      const data = await apiGet(`/search?q=${encodeURIComponent(query)}&limit=10`);
+      const data = await apiGet(`/search?q=${encodeURIComponent(q)}&limit=10`);
       if (data) {
         const chars = Array.isArray(data.characters) ? data.characters : [];
         const words = Array.isArray(data.words) ? data.words : [];
@@ -715,20 +876,23 @@ const ACTIONS = {
       }
     }
     if (raw.length === 0) return { entries: [], failed: true };
-    // Dịch gloss Anh -> Việt bằng Workers AI nếu có binding AI; không có
-    // thì giữ gloss tiếng Anh (đúng hành vi dự phòng của bản gốc).
-    const enriched = [];
-    for (const e of raw) {
-      const vi = e.english ? await aiTranslate(env, e.english, "en", "vi") : null;
-      enriched.push({
-        hanzi: e.hanzi,
-        simplified: e.hanzi,
-        pinyin: e.pinyin,
-        vietnamese: vi || e.english,
-        english: e.english,
-        pos: e.pos,
-      });
-    }
+    // Làm giàu song song: giản thể + nghĩa tiếng Việt cho từng mục.
+    const enriched = await Promise.all(
+      raw.map(async (e) => {
+        const [simp, vi] = await Promise.all([
+          toSimplified(env, e.hanzi),
+          e.english ? aiTranslate(env, e.english, "en", "vi") : Promise.resolve(null),
+        ]);
+        return {
+          hanzi: simp,
+          simplified: simp,
+          pinyin: e.pinyin,
+          vietnamese: vi || e.english,
+          english: e.english,
+          pos: e.pos,
+        };
+      }),
+    );
     await run(db, "INSERT OR IGNORE INTO dict_cache (key, payload, created_at) VALUES (?, ?, ?)", cacheKey, JSON.stringify(enriched), Date.now());
     return { entries: enriched, failed: false };
   },
