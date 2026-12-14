@@ -1,0 +1,25 @@
+{
+  "name": "Damu – Học tiếng Trung, nuôi thú cưng, học 540 bộ thủ",
+  "short_name": "Damu",
+  "description": "Học tiếng Trung cùng thú cưng chibi: 540 bộ thủ bằng flashcard, từ điển Trung – Việt có phát âm, nhiệm vụ kiếm cá nuôi thú mỗi ngày.",
+  "lang": "vi",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#fff5ec",
+  "theme_color": "#ff8fab",
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}

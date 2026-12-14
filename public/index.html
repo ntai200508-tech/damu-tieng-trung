@@ -1,18 +1,120 @@
 <!doctype html>
-<html lang="en">
+<html lang="vi">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
     <meta name="color-scheme" content="light dark" />
-    <!-- Empty inline icon: stops the browser fetching /favicon.ico, which
-         lives outside the space's routes and fails auth. -->
-    <link rel="icon" href="data:," />
-    <title>Damu</title>
+    <!-- SEO: Damu là web học tiếng Trung công khai tại
+         https://damu-tieng-trung.netlify.app/ — cho phép Google lập chỉ
+         mục. Gói Netlify/GitHub kèm robots.txt,
+         sitemap.xml, manifest, favicon và ảnh chia sẻ og-image.jpg. -->
+    <title>Damu – Học tiếng Trung, nuôi thú cưng, học 540 bộ thủ</title>
+    <meta
+      name="description"
+      content="Damu là web học tiếng Trung cùng thú cưng chibi: học 540 bộ thủ bằng flashcard, tra từ điển Trung – Việt hai chiều có phát âm, làm nhiệm vụ kiếm cá nuôi thú và chơi trò hái quả."
+    />
+    <meta
+      name="keywords"
+      content="Damu, học tiếng Trung, 540 bộ thủ, bộ thủ tiếng Trung, từ điển Trung Việt, flashcard tiếng Trung, nuôi thú cưng, học chữ Hán"
+    />
+    <meta name="robots" content="index, follow" />
+    <meta name="author" content="Damu" />
+    <meta name="application-name" content="Damu" />
+    <meta name="theme-color" content="#ff8fab" />
+    <link rel="canonical" href="https://damu-tieng-trung.netlify.app/" />
+    <!-- Favicon nhúng sẵn (bé mèo Damu) để bản trong Muse không phải tải
+         file ngoài; gói Netlify/GitHub thay bằng /favicon.png thật để
+         Google lấy được biểu tượng khi hiện kết quả tìm kiếm. -->
+    <link rel="icon" type="image/png" sizes="192x192" href="/favicon.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Damu" />
+    <meta property="og:locale" content="vi_VN" />
+    <meta property="og:url" content="https://damu-tieng-trung.netlify.app/" />
+    <meta property="og:title" content="Damu – Học tiếng Trung, nuôi thú cưng, học 540 bộ thủ" />
+    <meta
+      property="og:description"
+      content="Học tiếng Trung cùng thú cưng chibi: 540 bộ thủ bằng flashcard, từ điển Trung – Việt có phát âm, nhiệm vụ kiếm cá nuôi thú mỗi ngày."
+    />
+    <meta property="og:image" content="https://damu-tieng-trung.netlify.app/og-image.jpg" />
+    <meta property="og:image:type" content="image/jpeg" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="Damu – Học tiếng Trung cùng thú cưng chibi trong khu vườn" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Damu – Học tiếng Trung, nuôi thú cưng, học 540 bộ thủ" />
+    <meta
+      name="twitter:description"
+      content="Học tiếng Trung cùng thú cưng chibi: 540 bộ thủ bằng flashcard, từ điển Trung – Việt có phát âm, nhiệm vụ kiếm cá nuôi thú mỗi ngày."
+    />
+    <meta name="twitter:image" content="https://damu-tieng-trung.netlify.app/og-image.jpg" />
+    <meta name="twitter:image:alt" content="Damu – Học tiếng Trung cùng thú cưng chibi trong khu vườn" />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "WebSite",
+            "@id": "https://damu-tieng-trung.netlify.app/#website",
+            "url": "https://damu-tieng-trung.netlify.app/",
+            "name": "Damu",
+            "alternateName": "Damu học tiếng Trung",
+            "description": "Damu là web học tiếng Trung cùng thú cưng chibi: học 540 bộ thủ bằng flashcard, tra từ điển Trung – Việt hai chiều có phát âm, làm nhiệm vụ kiếm cá nuôi thú.",
+            "inLanguage": "vi"
+          },
+          {
+            "@type": "WebApplication",
+            "@id": "https://damu-tieng-trung.netlify.app/#app",
+            "url": "https://damu-tieng-trung.netlify.app/",
+            "name": "Damu – Học tiếng Trung, nuôi thú cưng, học 540 bộ thủ",
+            "description": "Ứng dụng web học tiếng Trung: nuôi thú cưng chibi, học 540 bộ thủ Thuyết văn bằng flashcard Leitner theo HSK, tra từ điển Trung – Việt hai chiều có phát âm và gợi ý khi gõ, trò chơi hái quả ôn từ.",
+            "applicationCategory": "EducationalApplication",
+            "operatingSystem": "Web",
+            "browserRequirements": "Requires JavaScript",
+            "inLanguage": "vi",
+            "image": "https://damu-tieng-trung.netlify.app/og-image.jpg",
+            "offers": {
+              "@type": "Offer",
+              "price": "0",
+              "priceCurrency": "VND"
+            },
+            "featureList": [
+              "Học 540 bộ thủ bằng flashcard",
+              "Từ điển Trung – Việt hai chiều có phát âm",
+              "Nuôi thú cưng chibi, làm nhiệm vụ kiếm cá",
+              "Trò chơi hái quả ôn từ vựng"
+            ]
+          }
+        ]
+      }
+    </script>
     
-  <link rel="stylesheet" crossorigin href="./assets/index-rf24wzpf.css"><script type="module" crossorigin src="./assets/index-89nfvqxw.js"></script></head>
+  <link rel="stylesheet" crossorigin href="./assets/index-rf24wzpf.css"><script type="module" crossorigin src="./assets/index-rkybaxdf.js"></script></head>
   <body>
-    <div
-      data-generated-space-root=""
-    ></div>
+    <div data-generated-space-root="">
+      <!-- Nội dung tĩnh cho máy tìm kiếm và lúc trang đang tải: React sẽ
+           thay thế toàn bộ khối này bằng giao diện thật (màn hình đăng
+           nhập) ngay khi ứng dụng chạy, nên nó không che màn hình nào. -->
+      <main style="max-width: 42rem; margin: 0 auto; padding: 2.5rem 1.25rem; font-family: system-ui, sans-serif; line-height: 1.6">
+        <h1>Damu – Học tiếng Trung, nuôi thú cưng, học 540 bộ thủ</h1>
+        <p>
+          Damu là trang web học tiếng Trung cùng một bé thú cưng chibi. Bạn chọn một bé thú,
+          cho bé ăn mỗi ngày, học flashcard để kiếm cá mua thức ăn và nhà cho bé, bé lớn dần
+          qua 3 giai đoạn tiến hóa.
+        </p>
+        <ul>
+          <li>Học 540 bộ thủ Thuyết văn giải tự bằng flashcard, phân nhóm theo nghĩa, mức ưu tiên A/B/C và cấp HSK1 đến HSK7-9, có hình ảnh minh họa và phát âm.</li>
+          <li>Tra từ điển Trung – Việt hai chiều (giản thể), gợi ý từ khi gõ, phát âm tiếng Trung và lưu từ vào bộ từ vựng của riêng bạn.</li>
+          <li>Làm nhiệm vụ mỗi ngày kiếm cá, mua sắm ở shop Bác Gấu, chơi trò hái quả ôn từ và tạo logo riêng từ bé thú của bạn.</li>
+        </ul>
+        <p>Đang mở Damu… nếu trang không tự hiện, bạn bật JavaScript rồi tải lại trang nhé.</p>
+      </main>
+    </div>
+    <noscript>
+      <p style="text-align: center; font-family: system-ui, sans-serif">
+        Damu cần JavaScript để nuôi thú và học tiếng Trung. Bạn bật JavaScript rồi tải lại trang nhé.
+      </p>
+    </noscript>
   </body>
 </html>

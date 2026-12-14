@@ -1,0 +1,6 @@
+# Damu – Học tiếng Trung, nuôi thú cưng, học 540 bộ thủ
+# Cho phép mọi máy tìm kiếm lập chỉ mục trang công khai của Damu.
+User-agent: *
+Allow: /
+
+Sitemap: https://damu-tieng-trung.netlify.app/sitemap.xml
