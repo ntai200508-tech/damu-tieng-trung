@@ -1299,6 +1299,37 @@ const ACTIONS = {
     return { correct: true, fishEarned: 2, fish, already: false };
   },
 
+  async claimMemoryReward(env, args) {
+    const db = env.DB;
+    const userId = await requireUser(db, args.token);
+    const instanceId = str(args.instanceId, 8, 80, "Lượt chơi");
+    const pairNs = Array.isArray(args.pairNs) ? args.pairNs.map((n) => Math.trunc(Number(n))) : [];
+    const distinct = [...new Set(pairNs)];
+    if (distinct.length < 2 || distinct.length > 8 || distinct.length !== pairNs.length) {
+      throw new Error("Các cặp bộ thủ chưa hợp lệ.");
+    }
+    if (!distinct.every((n) => RADICALS.some((r) => r.n === n))) {
+      throw new Error("Bộ thủ chưa hợp lệ.");
+    }
+    // Chống cộng trùng: mỗi ván thắng có một instanceId riêng; ghi dấu
+    // vào dict_cache, tải lại/lặp lại không cộng thêm cá.
+    const key = `memory:${userId}:${instanceId}`;
+    const marker = `${distinct.join(",")}:${randomHex(8)}`;
+    const existing = await q1(db, "SELECT payload FROM dict_cache WHERE key = ?", key);
+    if (existing) {
+      const wallet = await q1(db, "SELECT fish FROM wallets WHERE user_id = ?", userId);
+      return { fishEarned: 0, fish: wallet?.fish ?? 0, already: true };
+    }
+    await run(db, "INSERT OR IGNORE INTO dict_cache (key, payload, created_at) VALUES (?, ?, ?)", key, marker, Date.now());
+    const check = await q1(db, "SELECT payload FROM dict_cache WHERE key = ?", key);
+    if (!check || check.payload !== marker) {
+      const wallet = await q1(db, "SELECT fish FROM wallets WHERE user_id = ?", userId);
+      return { fishEarned: 0, fish: wallet?.fish ?? 0, already: true };
+    }
+    const fish = await addFish(db, userId, 5);
+    return { fishEarned: 5, fish, already: false };
+  },
+
   async getWordAudio(env, args) {
     const db = env.DB;
     await requireUser(db, args.token);
